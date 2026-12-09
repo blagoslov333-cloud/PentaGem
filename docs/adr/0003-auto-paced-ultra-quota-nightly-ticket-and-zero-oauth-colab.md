@@ -1,0 +1,9 @@
+# 0003. Auto-Paced Ultra Quota Nightly Ticket and Zero-OAuth Chunked Colab Streaming
+
+Overnight `02:00 AFK` workloads launch directly from Windows Task Scheduler into `pentagemd` (requiring zero open IDE window and zero LLM tokens for compiled macros) under a DPAPI-signed **Nightly Quota Ticket** (`nightly_queue.yaml`) whose limits are computed automatically by the **Auto Quota Pacer** from the live Google AI Ultra `paidComputeUnitsBalance` divided across remaining billing-cycle days plus rolling 24-hour `telemetry_ledger` and live badge checks. All Colab transfers—including multi-hundred-megabyte artifacts—use `$0` **Chunked Proxy Streams** over `X-Colab-Runtime-Proxy-Token` from local NVMe CAS with **Workload-Aware Fallback** (`H100 -> A100 -> L4` with 30-minute CAS checkpoints for training/media, `exact_tier_only = true` for Stage-5 latency benchmarks), while `CLIENT_CONFIDENTIAL` projects default to a `.pentagem.toml` local **Airgap Policy**.
+
+## Considered Options
+
+- **Manually configured daily CU and Deep Research limits**: Rejected because static guesses either starve valid jobs or exhaust the 2,000 CU monthly pool early instead of tracking real remaining Ultra quota.
+- **Passing a short-lived `drive.file` OAuth token into Colab VMs or using paid GCS V4 Signed URLs for `> 100 MB` files**: Rejected because `drive.file` exposes files created across *all* PentaGem projects (breaking cross-project isolation), while GCS buckets violate the `$0` cloud spend invariant.
+- **Reading `SecondBrain_Vault` directly from streamed `G:\My Drive\Penta_OS\`**: Rejected because compiling **Context Packs** across 10,000+ notes over virtual DriveFS incurs multi-minute HTTP latency; local NVMe (`F\second-brain`) serves `< 100 ms` reads with async mirroring (excluding `.obsidian/workspace*`).

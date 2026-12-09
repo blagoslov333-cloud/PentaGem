@@ -1,0 +1,27 @@
+# Stage-2A Secrets & Credentials (Never Commit)
+.env
+.env.*
+!.env.example
+*secret*
+*token*.json
+credentials.json
+oauth_client.json
+*.pem
+*.key
+*.p12
+*.pfx
+*.dpapi
+
+# Python & Tooling
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Ephemeral Runtime & Throwaway Spike Outputs
+spikes/artifacts/
+cas/
+daemon.json
+global_bus.db*

@@ -1,0 +1,13 @@
+[project]
+name = "pentagem"
+version = "0.1.0"
+description = "PentaGem (AI⁵) v2.3 — Zero-GUI Five-Platform Orchestration Daemon & Supervisor"
+requires-python = ">=3.12"
+dependencies = [
+    "httpx>=0.27",
+    "pydantic>=2.7",
+    "websockets>=12.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
