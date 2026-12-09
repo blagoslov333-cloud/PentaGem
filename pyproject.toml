@@ -9,6 +9,11 @@ dependencies = [
     "websockets>=12.0",
 ]
 
+[project.scripts]
+pentagemd = "pentagem.mcp_pipe:main"
+pentagem-cli = "pentagem.cli:main"
+pentagem-mcp-proxy = "pentagem.mcp_proxy:main"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [

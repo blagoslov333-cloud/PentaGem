@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "pentagem": {
+      "command": "pentagem-mcp-proxy",
+      "args": []
+    }
+  }
+}

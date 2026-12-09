@@ -1,0 +1,9 @@
+{
+  "name": "pentagem",
+  "version": "0.1.0",
+  "description": "PentaGem (AI5) Zero-GUI Five-Platform Orchestration Plugin",
+  "mcp": "mcp_config.json",
+  "hooks": "hooks.json",
+  "rules": "AGENTS.md",
+  "skills": ["skills/pentagem"]
+}
