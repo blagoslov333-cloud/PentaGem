@@ -11,6 +11,10 @@
     "specs/005_cdp_supervisor_triad.py": {
       "sha256": "24b016d652c21c3e42f9c0e84087c486704921384ab252e8ff946653dea9823a",
       "issue": "005"
+    },
+    "specs/007_colab_compute_triad.py": {
+      "sha256": "91eb1e48d906e5582a0e38e4e8ae27836fb74f60d3d9f672e458c365000d6239",
+      "issue": "007"
     }
   }
 }

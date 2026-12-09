@@ -14,3 +14,8 @@
 - **Proven Law:** Zero-TCP CDP Supervisor never opens a TCP debugging port (`0` TCP sockets), isolates browser/download demux per session, and guarantees bounded lifecycle transitions without leaked handles.
 - **Assumed Preconditions:** `BrowserLauncherPort` launches Chrome with pipe-based or isolated profile arguments; `NvmeCasStore` and `DlpScrubber` handle downloaded artifacts.
 - **Explicit Out-of-Scope & Cryptographic Receipt:** OS-level Chromium binary exploits and host firewall rules are out of scope; sealed `specs/005_cdp_supervisor_triad.py` SHA-256 `24b016d652c21c3e42f9c0e84087c486704921384ab252e8ff946653dea9823a`.
+
+## 007 — Headless Colab & Chunked Proxy Stream (`specs/007_colab_compute_triad.py`)
+- **Proven Law:** Headless Colab never provisions more than 1 active GPU runtime per job (`active_gpu_runtimes <= 1`), injects `0` VM OAuth tokens (`vm_oauth_tokens == 0`), enforces `exact_tier_only` (`H100 -> A100` fallback), and guarantees every acquired lease executes `DELETE`.
+- **Assumed Preconditions:** `GooglePkceAuthManager` provides host-side OAuth headers; `AttestationVerifier` and `WalSagaRunner` guard execution; `AutoQuotaPacer` governs tier selection.
+- **Explicit Out-of-Scope & Cryptographic Receipt:** Remote Colab backend hardware faults and external proxy network drops are out of scope; sealed `specs/007_colab_compute_triad.py` SHA-256 `91eb1e48d906e5582a0e38e4e8ae27836fb74f60d3d9f672e458c365000d6239`.
