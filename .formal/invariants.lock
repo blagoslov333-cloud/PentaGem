@@ -3,6 +3,10 @@
     "specs/002_attestation_triad.py": {
       "sha256": "d615877251d07f2f8874c6a1506c2d7cd7e76dbe3e1a909fa01df1c26dbf392b",
       "issue": "002"
+    },
+    "specs/006_wal_quota_triad.py": {
+      "sha256": "23c7ea7649d7144efee0b7ab269df7d64d0638c241f512211e270a5c0342a751",
+      "issue": "006"
     }
   }
 }
