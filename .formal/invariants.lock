@@ -7,6 +7,10 @@
     "specs/006_wal_quota_triad.py": {
       "sha256": "23c7ea7649d7144efee0b7ab269df7d64d0638c241f512211e270a5c0342a751",
       "issue": "006"
+    },
+    "specs/005_cdp_supervisor_triad.py": {
+      "sha256": "24b016d652c21c3e42f9c0e84087c486704921384ab252e8ff946653dea9823a",
+      "issue": "005"
     }
   }
 }
