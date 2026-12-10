@@ -246,11 +246,21 @@ def test_nightly_runner_supports_pure_yaml_queue(tmp_path: Path) -> None:
 def test_default_mcp_server_dispatches_cache_control_and_fails_closed_on_unconfigured_live(
     tmp_path: Path,
 ) -> None:
+    from pentagem import hooks
     from pentagem.mcp_pipe import build_default_mcp_server
 
     clock = _FakeClock()
+    now_ms = int(clock.now_utc().timestamp() * 1000)
     dpapi = DpapiSecretStore(backend=_FakeDpapiBackend())
+    (tmp_path / ".pentagem.toml").write_text(
+        'project_slug = "demo"\nsensitivity = "PUBLIC"\ndefault_ttl_class = "WORKING_BUS_30D"\n',
+        encoding="utf-8",
+    )
     state_dir = tmp_path / "state"
+    hmac_key = hooks.load_or_create_host_hmac_key(
+        key_path=state_dir / "attestation_hmac.dpapi",
+        secret_store=dpapi,
+    )
     cas = NvmeCasStore(state_dir / "cas", clock=clock)
     cache = AssetCacheService(cas, clock=clock)
     req_hash = AssetCacheService.compute_request_hash("gemini_app", {"prompt": "hi"})
@@ -259,6 +269,7 @@ def test_default_mcp_server_dispatches_cache_control_and_fails_closed_on_unconfi
 
     server = build_default_mcp_server(state_dir=state_dir, secret_store=dpapi, clock=clock)
 
+    ctx1 = sign_trusted_context(hmac_key, "conv-1", "mcp-call-1", str(tmp_path), now_ms).__dict__
     lookup_resp = server.handle_request(
         {
             "jsonrpc": "2.0",
@@ -266,15 +277,21 @@ def test_default_mcp_server_dispatches_cache_control_and_fails_closed_on_unconfi
             "method": "tools/call",
             "params": {
                 "name": "bridge_asset_lookup",
-                "arguments": {"request_hash": req_hash, "workspace_root": str(tmp_path)},
+                "arguments": {
+                    "request_hash": req_hash,
+                    "workspace_root": str(tmp_path),
+                    "_trusted_ctx": ctx1,
+                },
             },
         }
     )
+    assert lookup_resp is not None
     assert lookup_resp["result"]["isError"] is False
     lookup_body = json.loads(lookup_resp["result"]["content"][0]["text"])
     assert lookup_body["status"] == "CACHE_HIT"
     assert lookup_body["zero_paid_api_cost"] is True
 
+    ctx2 = sign_trusted_context(hmac_key, "conv-1", "mcp-call-2", str(tmp_path), now_ms).__dict__
     ctrl_resp = server.handle_request(
         {
             "jsonrpc": "2.0",
@@ -282,15 +299,21 @@ def test_default_mcp_server_dispatches_cache_control_and_fails_closed_on_unconfi
             "method": "tools/call",
             "params": {
                 "name": "pentagem_control",
-                "arguments": {"action": "quota_status"},
+                "arguments": {
+                    "action": "quota_status",
+                    "workspace_root": str(tmp_path),
+                    "_trusted_ctx": ctx2,
+                },
             },
         }
     )
+    assert ctrl_resp is not None
     ctrl_body = json.loads(ctrl_resp["result"]["content"][0]["text"])
     assert ctrl_body["status"] == "ok"
     assert ctrl_body["model_calls"] == 0
     assert "quarantined" in ctrl_body["metadata"]
 
+    ctx3 = sign_trusted_context(hmac_key, "conv-1", "mcp-call-3", str(tmp_path), now_ms).__dict__
     live_resp = server.handle_request(
         {
             "jsonrpc": "2.0",
@@ -302,10 +325,12 @@ def test_default_mcp_server_dispatches_cache_control_and_fails_closed_on_unconfi
                     "tool": "search_google",
                     "prompt": "hi",
                     "workspace_root": str(tmp_path),
+                    "_trusted_ctx": ctx3,
                 },
             },
         }
     )
+    assert live_resp is not None
     live_body = json.loads(live_resp["result"]["content"][0]["text"])
     assert live_body["status"] == "ERROR"
     assert live_body["error_code"] == "AUTH_REQUIRED"

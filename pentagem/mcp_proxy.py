@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
-import ctypes
+import json
 import sys
 from collections.abc import Callable
 from typing import Any, TextIO
 
-PIPE_NAME = r"\\.\pipe\pentagem_mcp"
+from pentagem.mcp_pipe import PIPE_NAME, open_windows_named_pipe
 
 
-def _open_windows_pipe(pipe_name: str) -> Any:
-    if sys.platform == "win32":
-        ctypes.windll.kernel32.WaitNamedPipeW(pipe_name, 5000)
-    return open(pipe_name, "r+", encoding="utf-8", buffering=1)
+def _is_notification(line: str) -> bool:
+    try:
+        obj = json.loads(line)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(obj, dict) and isinstance(obj.get("method"), str) and "id" not in obj
 
 
 def main(
@@ -27,7 +29,7 @@ def main(
     _ = argv
     in_stream = stdin or sys.stdin
     out_stream = stdout or sys.stdout
-    opener = pipe_opener or _open_windows_pipe
+    opener = pipe_opener or open_windows_named_pipe
     pipe = opener(PIPE_NAME)
     try:
         for line in in_stream:
@@ -35,6 +37,8 @@ def main(
                 continue
             pipe.write(line if line.endswith("\n") else line + "\n")
             pipe.flush()
+            if _is_notification(line):
+                continue
             resp = pipe.readline()
             if not resp:
                 break

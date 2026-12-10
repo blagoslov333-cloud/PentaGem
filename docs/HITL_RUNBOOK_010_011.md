@@ -15,9 +15,10 @@
 1. **`pentagem/cli.py` и инсталирани CLI команди (`pentagem-cli`, `pentagemd`, `pentagem-mcp-proxy`):**
    - Пакетът е инсталиран в editable режим (`pip install -e . --no-build-isolation --no-deps`), с `[tool.setuptools.packages.find] include = ["pentagem*"]` в `pyproject.toml`.
    - Всички подкоманди работят с реалните модули: `auth google`, `auth chrome`, `daemon start|stop|status`, `quota status|reset`, `airgap sign|verify`, `nightly sign|run`, `wait --job-id`, `cutover --verify|--apply|--rollback`.
-2. **`pentagem/mcp_pipe.py` (`build_default_mcp_server` и `serve_mcp_pipe`):**
-   - `serve_mcp_pipe()` по подразбиране стартира 6-инструментен `McpPipeServer`, свързан с локалните `NvmeCasStore`, `AssetCacheService`, `WalSagaStore`, `AutoQuotaPacer`, `NightlyTicketManager`, `AirgapPolicyLoader`, `ContextAttestationVerifier` и `ControlService`, с Win32 current-user SID DACL (`ConvertStringSecurityDescriptorToSecurityDescriptorW`) и мулти-сесиен accept цикъл.
-   - `bridge_asset_lookup` и `pentagem_control` работят локално веднага; `bridge_notebook_sync`, `bridge_notebook_studio`, `bridge_gemini_app` и `bridge_colab_compute` проверяват attestation + `Cache-Before-Gate` и връщат структуриран fail-closed `AUTH_REQUIRED` envelope (`zero_paid_api_cost=True`), докато не завършиш жив вход и свързването на живите HTTP/CDP адаптери в `010`.
+2. **`pentagem/mcp_pipe.py` + `pentagem/mcp_proxy.py` + `pentagem/adapters_rest.py`:**
+   - `serve_mcp_pipe()` стартира 8-инстанционен, многонишков `McpPipeServer` с 64-битови Win32 `ctypes` типове, fail-closed current-user SID DACL (`RuntimeError` при грешка), `<= 16 MiB` буфериран UTF-8 framing и пълни `inputSchema` + `notifications/*` / `ping` (0 `_meta.ui`); `pentagem-mcp-proxy` (`<= 70` реда) ползва `CreateFileW` + `WaitNamedPipeW` backoff и не блокира при notifications.
+   - `build_default_mcp_server()` изисква `_trusted_ctx` **fail-closed за всички 6 инструмента** (вкл. `bridge_asset_lookup`), ползва `verified.cwd`, чисти `_trusted_ctx` преди `Cache-Before-Gate` хеширането и закача **лениви `httpx` REST адаптери** (`Notebook v1` за `bridge_notebook_sync` и `Colab v1beta` за `bridge_colab_compute` с условно почистване на изоставени GPU наеми при старт), щом има `%USERPROFILE%\.pentagem\oauth_token.dpapi` и `PENTAGEM_OAUTH_CLIENT_ID`.
+   - `bridge_notebook_studio`, `bridge_gemini_app` и `notebook_chat` остават fail-closed с `AUTH_REQUIRED` (`zero_paid_api_cost=True`) до Фаза B2 (живите Chrome CDP селектори след `auth chrome` в `010`).
 3. **`plugin/hooks.json`, `pentagem/hooks.py` и `pentagem/nightly_runner.py`:**
    - `plugin/hooks.json` декларира и трите куки (`SessionStart`, `PreInvocation`, `PreToolUse`), свързани към `pentagem.hooks:session_start`, `pentagem.hooks:pre_invocation` и `pentagem.hooks:pre_tool_use` с DPAPI-запечатан HMAC ключ (`~/.pentagem/attestation_hmac.dpapi`).
    - Всички 4 bridge/control услуги (`ControlService`, `NotebookSyncService`, `NotebookStudioService`, `GeminiAppBridgeService`) извикват коректно `verify_and_authorize(...)`.
@@ -67,9 +68,10 @@ python specs\007_colab_compute_triad.py
 - `https://www.googleapis.com/auth/colaboratory`
 
 1. **Интерактивен PKCE OAuth директно през `pentagem-cli`:**
-   Попълни своя `CLIENT_ID` и `QUOTA_PROJECT`:
+   Попълни своя `CLIENT_ID` и `QUOTA_PROJECT` (задай и `$env:PENTAGEM_OAUTH_CLIENT_ID`, за да могат ленивите REST адаптери в `pentagemd` да зареждат токена автоматично):
    ```powershell
-   pentagem-cli auth google --client-id "<YOUR_DESKTOP_CLIENT_ID>" --quota-project "<YOUR_QUOTA_PROJECT_ID>" --interactive
+   $env:PENTAGEM_OAUTH_CLIENT_ID = "<YOUR_DESKTOP_CLIENT_ID>"
+   pentagem-cli auth google --client-id "$env:PENTAGEM_OAUTH_CLIENT_ID" --quota-project "<YOUR_QUOTA_PROJECT_ID>" --interactive
    ```
    Копирай отпечатания `https://accounts.google.com/...` URL в браузъра, влез и постави `?code=` стойността от redirect адреса в терминала. Токенът се запечатва директно в `%USERPROFILE%\.pentagem\oauth_token.dpapi`.
 
