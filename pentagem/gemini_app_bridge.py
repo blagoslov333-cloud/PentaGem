@@ -79,11 +79,15 @@ class GeminiAppBridgeService:
             and trusted_ctx is not None
             and workspace_root is not None
         ):
-            self._attestation.verify(
+            self._attestation.verify_and_authorize(
                 tool_name=f"bridge_gemini_app:{tool}",
-                args={"tool": tool, "prompt": prompt},
-                trusted_ctx_raw=trusted_ctx,
-                cwd=workspace_root,
+                args={
+                    "tool": tool,
+                    "prompt": prompt,
+                    "workspace_root": workspace_root,
+                    "_trusted_ctx": trusted_ctx,
+                },
+                target_surface="gemini_app",
             )
 
         if self._quarantined:

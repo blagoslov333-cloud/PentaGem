@@ -14,6 +14,9 @@ pentagemd = "pentagem.mcp_pipe:main"
 pentagem-cli = "pentagem.cli:main"
 pentagem-mcp-proxy = "pentagem.mcp_proxy:main"
 
+[tool.setuptools.packages.find]
+include = ["pentagem*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [

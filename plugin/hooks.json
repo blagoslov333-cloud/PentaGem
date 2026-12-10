@@ -1,7 +1,15 @@
 {
   "hooks": [
     {
-      "event": "pre_tool_use",
+      "event": "SessionStart",
+      "handler": "pentagem.hooks:session_start"
+    },
+    {
+      "event": "PreInvocation",
+      "handler": "pentagem.hooks:pre_invocation"
+    },
+    {
+      "event": "PreToolUse",
       "handler": "pentagem.hooks:pre_tool_use"
     }
   ]

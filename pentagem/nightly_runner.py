@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+
+import yaml
 
 from pentagem.dpapi import DpapiSecretStore
 from pentagem.nightly_ticket import NightlyTicketManager
@@ -53,7 +54,7 @@ class NightlyRunner:
         self._ticket_manager.verify_queue(queue_path)
 
         raw_text = queue_path.read_text(encoding="utf-8")
-        data = json.loads(raw_text)
+        data = yaml.safe_load(raw_text)
         jobs = data.get("jobs", []) if isinstance(data, dict) else []
 
         executed: list[str] = []

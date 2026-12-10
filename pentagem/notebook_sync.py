@@ -128,11 +128,16 @@ class NotebookSyncService:
             and trusted_ctx is not None
             and workspace_root is not None
         ):
-            self._attestation.verify(
+            self._attestation.verify_and_authorize(
                 tool_name=f"bridge_notebook_sync:{act}",
-                args={"notebook_id": notebook_id, "title": title},
-                trusted_ctx_raw=trusted_ctx,
-                cwd=workspace_root,
+                args={
+                    "notebook_id": notebook_id,
+                    "title": title,
+                    "workspace_root": workspace_root,
+                    "_trusted_ctx": trusted_ctx,
+                },
+                target_surface="notebook",
+                target_id=notebook_id,
             )
 
         if act == "create_notebook":

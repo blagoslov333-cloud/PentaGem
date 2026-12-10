@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import copy
 import re
+import secrets
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from pentagem.attestation import sign_trusted_context
+from pentagem.dpapi import DpapiSecretStore
 from pentagem.ports import ClockPort
 
 _MAX_CONTINUATIONS = 12
 _CAS_BUS_PATTERN = re.compile(r"g:[/\\]+_pentagem_cas_bus", re.IGNORECASE)
+_HMAC_KEY_PURPOSE = "pentagem.attestation.hmac_key.v1"
+_DEFAULT_HMAC_KEY_PATH = Path.home() / ".pentagem" / "attestation_hmac.dpapi"
 
 
 class _SystemClock:
@@ -99,3 +103,50 @@ class HookDispatcher:
             "decision": "allow",
             "overwrite": {"Arguments": reconstructed},
         }
+
+
+def load_or_create_host_hmac_key(
+    key_path: Path | None = None,
+    secret_store: DpapiSecretStore | None = None,
+) -> bytes:
+    """Load DPAPI-sealed 32-byte host HMAC key or generate and seal a new one."""
+    target = key_path or _DEFAULT_HMAC_KEY_PATH
+    store = secret_store or DpapiSecretStore()
+    if target.is_file():
+        key = store.unseal_from_file(target, _HMAC_KEY_PURPOSE)
+        if len(key) >= 32:
+            return key
+    key = secrets.token_bytes(32)
+    store.seal_to_file(target, key, _HMAC_KEY_PURPOSE)
+    return key
+
+
+def _default_dispatcher() -> HookDispatcher:
+    return HookDispatcher(hmac_key=load_or_create_host_hmac_key())
+
+
+def session_start(
+    event: dict[str, Any],
+    *,
+    dispatcher: HookDispatcher | None = None,
+) -> dict[str, Any]:
+    """Module-level Antigravity SessionStart hook entrypoint."""
+    return (dispatcher or _default_dispatcher()).handle_session_start(event)
+
+
+def pre_invocation(
+    event: dict[str, Any],
+    *,
+    dispatcher: HookDispatcher | None = None,
+) -> dict[str, Any]:
+    """Module-level Antigravity PreInvocation hook entrypoint."""
+    return (dispatcher or _default_dispatcher()).handle_pre_invocation(event)
+
+
+def pre_tool_use(
+    event: dict[str, Any],
+    *,
+    dispatcher: HookDispatcher | None = None,
+) -> dict[str, Any]:
+    """Module-level Antigravity PreToolUse hook entrypoint."""
+    return (dispatcher or _default_dispatcher()).handle_pre_tool_use(event)

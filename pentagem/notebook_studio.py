@@ -74,11 +74,16 @@ class NotebookStudioService:
             and trusted_ctx is not None
             and workspace_root is not None
         ):
-            self._attestation.verify(
+            self._attestation.verify_and_authorize(
                 tool_name=f"bridge_notebook_studio:{artifact_kind}",
-                args={"notebook_id": notebook_id, "artifact_kind": artifact_kind},
-                trusted_ctx_raw=trusted_ctx,
-                cwd=workspace_root,
+                args={
+                    "notebook_id": notebook_id,
+                    "artifact_kind": artifact_kind,
+                    "workspace_root": workspace_root,
+                    "_trusted_ctx": trusted_ctx,
+                },
+                target_surface="notebook",
+                target_id=notebook_id,
             )
 
         if artifact_kind not in STUDIO_ARTIFACT_KINDS:

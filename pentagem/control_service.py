@@ -6,9 +6,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from pentagem.airgap import AirgapPolicyLoader
 from pentagem.attestation import ContextAttestationVerifier
 from pentagem.nightly_ticket import NightlyTicketManager
 from pentagem.quota_pacer import AutoQuotaPacer
+from pentagem.wal_saga import WalSagaStore
 
 
 @dataclass(frozen=True)
@@ -32,10 +34,14 @@ class ControlService:
         quota_pacer: AutoQuotaPacer | None = None,
         nightly_manager: NightlyTicketManager | None = None,
         attestation: ContextAttestationVerifier | None = None,
+        airgap_loader: AirgapPolicyLoader | None = None,
+        wal_store: WalSagaStore | None = None,
     ) -> None:
         self._quota = quota_pacer
         self._nightly = nightly_manager
         self._attestation = attestation
+        self._airgap = airgap_loader
+        self._wal = wal_store
         self._gates: dict[str, dict[str, bool]] = {}
 
     def _gate_state(self, slug: str) -> dict[str, bool]:
@@ -64,11 +70,17 @@ class ControlService:
             and trusted_ctx is not None
             and workspace_root is not None
         ):
-            self._attestation.verify(
+            self._attestation.verify_and_authorize(
                 tool_name=f"pentagem_control:{action}",
-                args={"action": action, "slug": slug, "stage": stage, "gate": gate},
-                trusted_ctx_raw=trusted_ctx,
-                cwd=workspace_root,
+                args={
+                    "action": action,
+                    "slug": slug,
+                    "stage": stage,
+                    "gate": gate,
+                    "workspace_root": workspace_root,
+                    "_trusted_ctx": trusted_ctx,
+                },
+                target_surface=None,
             )
 
         s = slug or "default"
@@ -140,19 +152,85 @@ class ControlService:
                 },
             )
 
-        ops = {
-            "quota_status",
-            "quota_reset",
-            "enqueue_nightly",
-            "airgap_status",
-            "daemon_health",
-        }
-        if action in ops:
+        if action == "quota_status":
+            meta: dict[str, Any] = {}
+            if self._quota is not None:
+                with self._quota._connect() as conn:  # noqa: SLF001
+                    row = conn.execute(
+                        "SELECT quarantined, quarantine_reason, updated_at "
+                        "FROM quota_state WHERE id = 1"
+                    ).fetchone()
+                meta["quarantined"] = bool(row["quarantined"]) if row else False
+                meta["quarantine_reason"] = str(row["quarantine_reason"]) if row else ""
+                meta["updated_at"] = str(row["updated_at"]) if row else ""
+            return ControlResultEnvelope(status="ok", action=action, model_calls=0, metadata=meta)
+
+        if action == "quota_reset":
+            reason = str((parameters or {}).get("reason", "control_reset"))
+            if self._quota is not None:
+                self._quota.reset_quarantine(reason)
             return ControlResultEnvelope(
                 status="ok",
                 action=action,
                 model_calls=0,
-                metadata={"job_id": job_id, "nightly_ticket_path": nightly_ticket_path},
+                metadata={"reset_reason": reason},
+            )
+
+        if action == "airgap_status":
+            ws = workspace_root or Path(".")
+            if self._airgap is not None:
+                pol = self._airgap.load(ws)
+                return ControlResultEnvelope(
+                    status="ok",
+                    action=action,
+                    model_calls=0,
+                    metadata={
+                        "project_slug": pol.project_slug,
+                        "sensitivity": pol.sensitivity,
+                        "allowlist_valid": pol.allowlist_valid,
+                        "fail_closed_reason": pol.fail_closed_reason,
+                    },
+                )
+            return ControlResultEnvelope(
+                status="ok",
+                action=action,
+                model_calls=0,
+                metadata={"workspace_root": str(ws)},
+            )
+
+        if action == "enqueue_nightly":
+            if self._nightly is not None and nightly_ticket_path:
+                ticket = self._nightly.verify_queue(Path(nightly_ticket_path))
+                return ControlResultEnvelope(
+                    status="ok",
+                    action=action,
+                    model_calls=0,
+                    metadata={"max_jobs": ticket.max_jobs, "jobs": len(ticket.jobs)},
+                )
+            return ControlResultEnvelope(
+                status="ok",
+                action=action,
+                model_calls=0,
+                metadata={"nightly_ticket_path": nightly_ticket_path},
+            )
+
+        if action == "daemon_health":
+            active_leases = 0
+            if self._wal is not None:
+                with self._wal._connect() as conn:  # noqa: SLF001
+                    has_tbl = conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='colab_gpu_leases'"
+                    ).fetchone()
+                    if has_tbl is not None:
+                        row = conn.execute(
+                            "SELECT COUNT(*) AS cnt FROM colab_gpu_leases WHERE status = 'ACTIVE'"
+                        ).fetchone()
+                        active_leases = int(row["cnt"]) if row else 0
+            return ControlResultEnvelope(
+                status="ok",
+                action=action,
+                model_calls=0,
+                metadata={"job_id": job_id, "active_gpu_leases": active_leases},
             )
 
         return ControlResultEnvelope(

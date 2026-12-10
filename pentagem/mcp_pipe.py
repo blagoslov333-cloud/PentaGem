@@ -5,7 +5,24 @@ from __future__ import annotations
 import json
 import sys
 from collections.abc import Callable
+from dataclasses import asdict
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
+
+from pentagem.airgap import AirgapPolicyLoader
+from pentagem.asset_cache import AssetCacheService
+from pentagem.attestation import CloudSurface, ContextAttestationVerifier
+from pentagem.cas import NvmeCasStore
+from pentagem.cdp_supervisor import build_current_user_sddl
+from pentagem.control_service import ControlService
+from pentagem.dpapi import DpapiSecretStore
+from pentagem.envelopes import BridgeResultEnvelope
+from pentagem.hooks import load_or_create_host_hmac_key
+from pentagem.nightly_ticket import NightlyTicketManager
+from pentagem.ports import ClockPort
+from pentagem.quota_pacer import AutoQuotaPacer
+from pentagem.wal_saga import WalSagaStore
 
 PIPE_NAME = r"\\.\pipe\pentagem_mcp"
 MAX_FRAME_BYTES = 16 * 1024 * 1024  # 16 MiB
@@ -31,8 +48,23 @@ _TOOL_DESCRIPTIONS: dict[str, str] = {
 ToolHandler = Callable[[str, dict[str, Any]], dict[str, Any]]
 
 
+class _SystemClock:
+    def now_utc(self) -> datetime:
+        return datetime.now(UTC)
+
+
 def _default_handler(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     return {"ok": True, "tool": name, "arguments": arguments}
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
 
 
 class McpPipeServer:
@@ -128,10 +160,180 @@ class McpPipeServer:
         }
 
 
+def build_default_mcp_server(
+    state_dir: Path | None = None,
+    *,
+    secret_store: DpapiSecretStore | None = None,
+    clock: ClockPort | None = None,
+    attestation: ContextAttestationVerifier | None = None,
+) -> McpPipeServer:
+    """Build a 6-tool McpPipeServer wired to local CAS, WAL, Quota, Airgap, and Control."""
+    root = state_dir or (Path.home() / ".pentagem")
+    root.mkdir(parents=True, exist_ok=True)
+    clk: ClockPort = clock or _SystemClock()
+    dpapi = secret_store or DpapiSecretStore()
+
+    cas = NvmeCasStore(root / "cas", clock=clk)
+    cache = AssetCacheService(cas, clock=clk)
+    wal = WalSagaStore(root / "pentagem_wal.db", clock=clk)
+    pacer = AutoQuotaPacer(root / "quota.db", clock=clk)
+    nightly = NightlyTicketManager(dpapi_store=dpapi, clock=clk)
+    airgap = AirgapPolicyLoader(secret_store=dpapi, clock=clk)
+
+    if attestation is None:
+        hmac_key = load_or_create_host_hmac_key(
+            key_path=root / "attestation_hmac.dpapi",
+            secret_store=dpapi,
+        )
+        verifier = ContextAttestationVerifier(hmac_key=hmac_key, airgap_loader=airgap, clock=clk)
+    else:
+        verifier = attestation
+
+    control = ControlService(
+        quota_pacer=pacer,
+        nightly_manager=nightly,
+        attestation=verifier,
+        airgap_loader=airgap,
+        wal_store=wal,
+    )
+
+    def _asset_lookup_handler(_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        ws = Path(str(args.get("workspace_root", ".")))
+        env = cache.lookup(
+            request_hash=args.get("request_hash"),
+            sha256=args.get("sha256"),
+            tool=args.get("tool"),
+            job_id=args.get("job_id"),
+            include_queue=bool(args.get("include_queue", False)),
+            limit=int(args.get("limit", 10)),
+            workspace_root=ws,
+        )
+        return _json_safe(asdict(env))
+
+    def _control_handler(_name: str, args: dict[str, Any]) -> dict[str, Any]:
+        ws_raw = args.get("workspace_root")
+        ws = Path(str(ws_raw)) if ws_raw is not None else None
+        env = control.handle(
+            action=str(args.get("action", "")),
+            slug=args.get("slug"),
+            stage=args.get("stage"),
+            gate=args.get("gate"),
+            approved=args.get("approved"),
+            thread_urls=args.get("thread_urls"),
+            metrics=args.get("metrics"),
+            thresholds=args.get("thresholds"),
+            passed=args.get("passed"),
+            fallback_verdict=args.get("fallback_verdict"),
+            nightly_ticket_path=args.get("nightly_ticket_path"),
+            job_id=args.get("job_id"),
+            parameters=args.get("parameters"),
+            workspace_root=ws,
+            trusted_ctx=args.get("_trusted_ctx"),
+        )
+        return _json_safe(asdict(env))
+
+    def _make_bridge_handler(
+        surface: CloudSurface,
+        default_tool: str,
+    ) -> ToolHandler:
+        def _handler(name: str, args: dict[str, Any]) -> dict[str, Any]:
+            if "_trusted_ctx" in args:
+                verifier.verify_and_authorize(tool_name=name, args=args, target_surface=surface)
+
+            ws_raw = args.get("workspace_root")
+            tool_label = str(args.get("tool") or args.get("artifact_kind") or default_tool)
+            req_hash = AssetCacheService.compute_request_hash(name, dict(args))
+            if ws_raw is not None and not args.get("force_refresh", False):
+                cached = cache.lookup(
+                    request_hash=req_hash,
+                    sha256=None,
+                    tool=tool_label,
+                    job_id=args.get("job_id"),
+                    include_queue=False,
+                    limit=1,
+                    workspace_root=Path(str(ws_raw)),
+                )
+                if cached.status == "CACHE_HIT":
+                    return _json_safe(asdict(cached))
+
+            env = BridgeResultEnvelope(
+                status="ERROR",
+                tool=tool_label,
+                request_hash=req_hash,
+                zero_paid_api_cost=True,
+                error_code="AUTH_REQUIRED",
+                remediation=(
+                    f"Live {surface} runtime adapter is not initialized in pentagemd; "
+                    "complete `pentagem-cli auth google` and `pentagem-cli auth chrome` first."
+                ),
+            )
+            return _json_safe(asdict(env))
+
+        return _handler
+
+    handlers: dict[str, ToolHandler] = {
+        "bridge_asset_lookup": _asset_lookup_handler,
+        "pentagem_control": _control_handler,
+        "bridge_notebook_sync": _make_bridge_handler("notebook", "notebook_sync"),
+        "bridge_notebook_studio": _make_bridge_handler("notebook", "notebook_studio"),
+        "bridge_gemini_app": _make_bridge_handler("gemini_app", "gemini_app"),
+        "bridge_colab_compute": _make_bridge_handler("colab", "colab_compute"),
+    }
+    return McpPipeServer(tool_handlers=handlers)
+
+
+def _get_current_user_sid() -> str | None:
+    if sys.platform != "win32":
+        return None
+    import subprocess
+
+    proc = subprocess.run(
+        ["whoami", "/user", "/fo", "csv", "/nh"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0 or "," not in proc.stdout:
+        return None
+    parts = [p.strip().strip('"') for p in proc.stdout.strip().split(",")]
+    return parts[-1] if parts else None
+
+
+def _build_win32_security_attributes(sddl: str) -> tuple[Any, Any] | None:
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    class _SecurityAttributes(ctypes.Structure):
+        _fields_ = [
+            ("nLength", wintypes.DWORD),
+            ("lpSecurityDescriptor", wintypes.LPVOID),
+            ("bInheritHandle", wintypes.BOOL),
+        ]
+
+    advapi32 = ctypes.windll.advapi32
+    sd = wintypes.LPVOID()
+    ok = advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl,
+        1,  # SDDL_REVISION_1
+        ctypes.byref(sd),
+        None,
+    )
+    if not ok:
+        return None
+    sa = _SecurityAttributes()
+    sa.nLength = ctypes.sizeof(_SecurityAttributes)
+    sa.lpSecurityDescriptor = sd
+    sa.bInheritHandle = False
+    return sa, sd
+
+
 def serve_mcp_pipe(
     pipe_name: str = PIPE_NAME,
     max_instances: int = 8,
     server: McpPipeServer | None = None,
+    max_sessions: int | None = None,
 ) -> int:
     """Serve JSON-RPC 2.0 over Windows Named Pipe with current-user SID DACL."""
     if sys.platform != "win32":
@@ -145,36 +347,53 @@ def serve_mcp_pipe(
     pipe_type_byte = 0x00000000
     pipe_wait = 0x00000000
     invalid_handle = wintypes.HANDLE(-1).value
-    dispatcher = server or McpPipeServer()
+    dispatcher = server or build_default_mcp_server()
 
-    handle = kernel32.CreateNamedPipeW(
-        pipe_name,
-        pipe_access_duplex,
-        pipe_type_byte | pipe_wait,
-        max_instances,
-        65536,
-        65536,
-        0,
-        None,
-    )
-    if handle == invalid_handle:
-        return 1
+    sa_bundle = None
+    sid = _get_current_user_sid()
+    if sid:
+        sa_bundle = _build_win32_security_attributes(build_current_user_sddl(sid))
+
+    sa_ptr = ctypes.byref(sa_bundle[0]) if sa_bundle is not None else None
+    sessions = 0
     try:
-        if kernel32.ConnectNamedPipe(handle, None) == 0:
-            return 1
-        buf = ctypes.create_string_buffer(65536)
-        read_bytes = wintypes.DWORD(0)
-        while kernel32.ReadFile(handle, buf, 65536, ctypes.byref(read_bytes), None):
-            if read_bytes.value == 0:
-                break
-            for raw_line in buf.raw[: read_bytes.value].decode("utf-8").splitlines():
-                if not raw_line.strip():
-                    continue
-                resp = (json.dumps(dispatcher.handle_line(raw_line)) + "\n").encode("utf-8")
-                written = wintypes.DWORD(0)
-                kernel32.WriteFile(handle, resp, len(resp), ctypes.byref(written), None)
+        while max_sessions is None or sessions < max_sessions:
+            handle = kernel32.CreateNamedPipeW(
+                pipe_name,
+                pipe_access_duplex,
+                pipe_type_byte | pipe_wait,
+                max_instances,
+                65536,
+                65536,
+                0,
+                sa_ptr,
+            )
+            if handle == invalid_handle:
+                return 1
+            try:
+                if kernel32.ConnectNamedPipe(handle, None) == 0:
+                    err = kernel32.GetLastError()
+                    if err != 535:  # ERROR_PIPE_CONNECTED
+                        return 1
+                buf = ctypes.create_string_buffer(65536)
+                read_bytes = wintypes.DWORD(0)
+                while kernel32.ReadFile(handle, buf, 65536, ctypes.byref(read_bytes), None):
+                    if read_bytes.value == 0:
+                        break
+                    for raw_line in buf.raw[: read_bytes.value].decode("utf-8").splitlines():
+                        if not raw_line.strip():
+                            continue
+                        resp = (json.dumps(dispatcher.handle_line(raw_line)) + "\n").encode("utf-8")
+                        written = wintypes.DWORD(0)
+                        kernel32.WriteFile(handle, resp, len(resp), ctypes.byref(written), None)
+                    kernel32.FlushFileBuffers(handle)
+                kernel32.DisconnectNamedPipe(handle)
+            finally:
+                kernel32.CloseHandle(handle)
+            sessions += 1
     finally:
-        kernel32.CloseHandle(handle)
+        if sa_bundle is not None:
+            kernel32.LocalFree(sa_bundle[1])
     return 0
 
 
