@@ -4,7 +4,9 @@
 !.env.example
 *secret*
 *token*.json
+token*.json
 credentials.json
+credentials*.json
 oauth_client.json
 *.pem
 *.key
@@ -12,10 +14,17 @@ oauth_client.json
 *.pfx
 *.dpapi
 
-# Python & Tooling
+# Databases & Logs
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# Python, Node & Tooling
 __pycache__/
 *.py[cod]
 .venv/
+node_modules/
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/
@@ -24,5 +33,6 @@ __pycache__/
 # Ephemeral Runtime & Throwaway Spike Outputs
 spikes/artifacts/
 cas/
+.trigem_assets/
 daemon.json
 global_bus.db*
