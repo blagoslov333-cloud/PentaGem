@@ -62,9 +62,13 @@ class TriZoneDriveAdapter:
 
     def _assert_not_forbidden(self, path: Path) -> None:
         """Reject any path targeting the forbidden architecture folder before touching disk."""
-        raw_norm = os.path.normcase(os.path.normpath(str(path)))
-        forb_norm = os.path.normcase(os.path.normpath(str(self._forbidden_root)))
-        if raw_norm == forb_norm or raw_norm.startswith(forb_norm + os.sep):
+        raw_norm = os.path.normcase(os.path.normpath(str(path))).replace("\\", "/").lower()
+        forb_norm = (
+            os.path.normcase(os.path.normpath(str(self._forbidden_root)))
+            .replace("\\", "/")
+            .lower()
+        )
+        if raw_norm == forb_norm or raw_norm.startswith(forb_norm + "/"):
             raise ZoneBoundaryError(f"Forbidden zone access rejected: {path}")
         if "pentagem (ai⁵)" in raw_norm:
             raise ZoneBoundaryError(f"Forbidden zone access rejected: {path}")

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import sys
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
@@ -157,7 +158,30 @@ def test_nightly_runner_fail_closed_and_morning_briefing(tmp_path: Path) -> None
         def now_utc(self) -> datetime:
             return datetime(2026, 12, 9, 2, 0, tzinfo=UTC)
 
-    dpapi = DpapiSecretStore()
+    if sys.platform == "win32":
+        dpapi = DpapiSecretStore()
+    else:
+        import hashlib
+        import hmac
+
+        class _InMemDpapiBackend:
+            _key = b"ci-posix-dpapi-key"
+
+            def protect(self, plaintext: bytes, entropy: bytes) -> bytes:
+                stream = hashlib.sha256(self._key + entropy).digest()
+                masked = bytes(b ^ stream[i % len(stream)] for i, b in enumerate(plaintext))
+                mac = hmac.new(self._key, entropy + b":" + masked, hashlib.sha256).digest()
+                return mac + masked
+
+            def unprotect(self, ciphertext: bytes, entropy: bytes) -> bytes:
+                mac, masked = ciphertext[:32], ciphertext[32:]
+                expected = hmac.new(self._key, entropy + b":" + masked, hashlib.sha256).digest()
+                if not hmac.compare_digest(mac, expected):
+                    raise ValueError("MAC mismatch")
+                stream = hashlib.sha256(self._key + entropy).digest()
+                return bytes(b ^ stream[i % len(stream)] for i, b in enumerate(masked))
+
+        dpapi = DpapiSecretStore(backend=_InMemDpapiBackend())
     mgr = NightlyTicketManager(dpapi_store=dpapi, clock=_FakeClock())
 
     queue_path = tmp_path / "nightly_queue.json"
