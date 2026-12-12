@@ -1,12 +1,51 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "pentagem"
 version = "0.1.0"
-description = "PentaGem (AI⁵) v2.3 — Zero-GUI Five-Platform Orchestration Daemon & Supervisor"
+description = "PentaGem (AI^5) — Zero-GUI five-platform orchestration daemon uniting Antigravity, Google Drive, Google Colab, Gemini Notebook, and Gemini App"
+readme = "README.md"
+license = "Apache-2.0"
 requires-python = ">=3.12"
+authors = [
+  { name = "PentaGem Contributors" },
+]
+keywords = [
+  "ai-agents",
+  "mcp",
+  "gemini",
+  "notebooklm",
+  "google-colab",
+  "google-drive",
+  "windows",
+  "formal-verification",
+  "local-first",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Operating System :: MacOS",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+]
 dependencies = [
     "httpx>=0.27",
     "pydantic>=2.7",
     "websockets>=12.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.2",
+    "pytest-asyncio>=0.23",
+    "ruff>=0.5",
 ]
 
 [project.scripts]
@@ -14,11 +53,17 @@ pentagemd = "pentagem.mcp_pipe:main"
 pentagem-cli = "pentagem.cli:main"
 pentagem-mcp-proxy = "pentagem.mcp_proxy:main"
 
+[project.urls]
+Homepage = "https://github.com/blagoslov333-cloud/pentagem"
+Repository = "https://github.com/blagoslov333-cloud/pentagem"
+Issues = "https://github.com/blagoslov333-cloud/pentagem/issues"
+
 [tool.setuptools.packages.find]
 include = ["pentagem*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
 markers = [
     "hitl: Human-in-the-loop or live external integration tests excluded from AFK runs",
 ]

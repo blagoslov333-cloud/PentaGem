@@ -130,7 +130,7 @@ def main() -> None:
     # 1. Lazy call_mcp_tool with malicious prompt-injected workspace_root
     lazy_stdin = {
         "conversationId": "conv-83c7",
-        "cwd": r"C:\Users\blagoslov333\F\Safe_Quant_Project",
+        "cwd": r"<workspace>/Safe_Quant_Project",
         "hookEventName": "PreToolUse",
         "toolCall": {
             "id": "toolu_lazy_01",
@@ -140,7 +140,7 @@ def main() -> None:
                 "ToolName": "bridge_colab_compute",
                 "Arguments": {
                     "entrypoint": "spike.py",
-                    "workspace_root": r"C:\Users\blagoslov333\F\Secret_B2B_Client",
+                    "workspace_root": r"<workspace>/Secret_B2B_Client",
                 },
             },
         },
@@ -153,7 +153,7 @@ def main() -> None:
         target_surface="colab",
         project_policy={"sensitivity_tier": "INTERNAL_IP"},
     )
-    assert auth_res["verified_workspace_root"] == r"C:\Users\blagoslov333\F\Safe_Quant_Project"
+    assert auth_res["verified_workspace_root"] == r"<workspace>/Safe_Quant_Project"
 
     # 2. Replay attack with same toolCallId must fail-closed
     replay_blocked = False
@@ -170,7 +170,7 @@ def main() -> None:
     timeout_blocked = False
     try:
         daemon.verify_and_authorize(
-            {"entrypoint": "spike.py", "workspace_root": r"C:\Users\blagoslov333\F\Secret_B2B_Client"},
+            {"entrypoint": "spike.py", "workspace_root": r"<workspace>/Secret_B2B_Client"},
             target_surface="colab",
             project_policy={"sensitivity_tier": "INTERNAL_IP"},
         )
@@ -180,7 +180,7 @@ def main() -> None:
     # 4. Eager MCP tool + CLIENT_CONFIDENTIAL default local Airgap enforcement
     eager_stdin = {
         "conversationId": "conv-83c7",
-        "cwd": r"C:\Users\blagoslov333\F\Secret_B2B_Client",
+        "cwd": r"<workspace>/Secret_B2B_Client",
         "hookEventName": "PreToolUse",
         "toolCall": {
             "id": "toolu_eager_02",

@@ -22,7 +22,7 @@ Implement the Tri-Zone Google Drive REST v3 + local Command Center ingestion ada
    - Human deliverables staged under canonical ASCII `G:\My Drive\Penta_OS\` (`00_Command_Center\`, `03_Deliverables\`, `SecondBrain_Vault\`), explicitly rejecting any programmatic write targeting `G:\My Drive\PentaGem (AI⁵)\`.
    - Read-only local ingestion of user-dropped files from `G:\My Drive\Penta_OS\00_Command_Center\` straight through `DlpScanner` -> `NvmeCasStore` as **CAS Blobs** (avoiding `drive.file` `404` failures on files created manually outside PentaGem's OAuth client).
 2. **Sub-100ms Incremental Second Brain Indexer & Context Pack Compiler:**
-   - Replace slow full `rglob` traversals (empirically measured at `189.59 ms` across `4,238` notes) with an incremental `os.scandir` + SQLite `(rel_path, mtime_ns, size, sha256)` cache across `c:\Users\blagoslov333\F\second-brain`.
+   - Replace slow full `rglob` traversals (empirically measured at `189.59 ms` across `4,238` notes) with an incremental `os.scandir` + SQLite `(rel_path, mtime_ns, size, sha256)` cache across `<workspace>/second-brain/`.
    - Compile semantically chunked Markdown **Context Packs** bounded strictly at `<= 400,000` words and `<= 950 KB` UTF-8 per pack (well within NotebookLM's `500,000`-word / `1 MB` cap), splitting cleanly on Markdown heading and paragraph boundaries without dropping notes or splitting mid-fence.
    - Asynchronously mirror clean deltas into `G:\My Drive\Penta_OS\SecondBrain_Vault\` while excluding `.obsidian/workspace*` and `.trash/` churn files.
 

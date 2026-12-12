@@ -11,7 +11,7 @@
 
 ## What to build
 
-Assemble the runtime daemon endpoints, 50-line stateless `stdio` MCP proxy, headless CLI (`pentagem-cli`), `02:00 AFK` Windows Task Scheduler runner, and atomic cutover bundle inside `c:\Users\blagoslov333\F\PentaGem`:
+Assemble the runtime daemon endpoints, 50-line stateless `stdio` MCP proxy, headless CLI (`pentagem-cli`), `02:00 AFK` Windows Task Scheduler runner, and atomic cutover bundle inside `<repo-root>/`:
 
 1. **`pentagemd` Named Pipe JSON-RPC Server & ~50-Line Stateless `stdio` Proxy:** Serve JSON-RPC 2.0 over `\\.\pipe\pentagem_mcp` (current-user SID DACL, 8-instance pool, newline-delimited UTF-8 frames bounded at `<= 16 MiB` passing **CAS Blobs** by SHA-256 reference). Expose strictly the 6 Deep MCP tools (`bridge_gemini_app`, `bridge_notebook_studio`, `bridge_notebook_sync`, `bridge_asset_lookup`, `bridge_colab_compute`, `pentagem_control`) with `resources/list` returning `[]` and zero `_meta.ui` HTML metadata (`G3` Zero-GUI mandate). Pair with an ultra-thin ~50-line stateless `stdio` proxy (`pentagem-mcp-proxy`) forwarding `stdin`/`stdout` lines to `\\.\pipe\pentagem_mcp` over `WaitNamedPipeW`.
 2. **Headless CLI (`pentagem-cli`) & Native Zero-Timer Reactive Wakeup:** Expose `auth google`, `auth chrome`, `daemon start|stop|status`, `quota status|reset`, `airgap sign|verify`, `nightly sign|run`, `wait --job-id <id>`, and `cutover --verify|--apply|--rollback`. Implement `pentagem-cli wait --job-id` cleanly so an async background `run_command` exits immediately on terminal or gate-blocked WAL state transitions using `0` `schedule()` timers and `0` polling LLM tokens.

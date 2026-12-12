@@ -1,0 +1,12 @@
+# Normalize line endings across Windows, macOS, and Linux
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.sh text eol=lf
+
+# Classify documentation, formal specs, and spikes for GitHub Linguist
+docs/** linguist-documentation
+issues/** linguist-documentation
+specs/** linguist-documentation
+spikes/** linguist-vendored

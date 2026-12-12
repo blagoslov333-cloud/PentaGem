@@ -1,6 +1,6 @@
 # Честен разбор: Защо след задачата за „Секция 0.1“ бяха променени 13 файла (+1,486 / -256 реда)
 
-> **Цел на този документ:** Пълен, прям и без никакви извинения анализ на това какво точно се случи в хода за Секция 0 / 0.1 на [HITL_RUNBOOK_010_011.md](file:///C:/Users/blagoslov333/F/PentaGem/docs/HITL_RUNBOOK_010_011.md) (който завърши с комит `c0ee932` на бранч `master` в `C:\Users\blagoslov333\F\PentaGem`).
+> **Цел на този документ:** Пълен, прям и без никакви извинения анализ на това какво точно се случи в хода за Секция 0 / 0.1 на `docs/HITL_RUNBOOK_010_011.md` (който завърши с комит `c0ee932` на бранч `master` в `<repo-root>/`).
 >
 > **Отговаря директно на четирите ти въпроса:**
 > 1. Откъде идват `+1,486 / -256` реда в 13 файла (и защо в git се вижда `+1,797 / -97`)?
@@ -15,7 +15,7 @@
 ### Защо виждаш две различни числа за една и съща промяна?
 
 1. **В дифа на редактора (конкретния ход за Секция 0.1):** **`+1,476`..`+1,486` добавени / `-256` изтрити реда в 13 файла.**
-   - Причината за това число е, че [HITL_RUNBOOK_010_011.md](file:///C:/Users/blagoslov333/F/PentaGem/docs/HITL_RUNBOOK_010_011.md) (480 реда) **вече съществуваше на диска** от предишния ход (беше нов и все още некомитнат файл).
+   - Причината за това число е, че `docs/HITL_RUNBOOK_010_011.md` (480 реда) **вече съществуваше на диска** от предишния ход (беше нов и все още некомитнат файл).
    - В този ход той беше преработен и съкратен от 480 на 379 реда: Python `difflib` отчита `+58 / -159` реда за него (а `git diff --no-index` дава `+47 / -148` — разликата е единствено в това как алгоритъмът групира пренаредените редове, като нетната промяна и при двата е **точно `-101` реда**).
    - Останалите 12 файла добавиха **точно `+1,418 / -97` реда** (`97 + 159 = 256` изтрити реда точно). Картата за промени в интерфейса на Antigravity отчете `+1,486 / -256`.
 2. **В `git show --stat c0ee932`:** **`+1,797` добавени / `-97` изтрити реда в 13 файла.**
@@ -27,16 +27,16 @@
 
 | Категория | Файлове | В хода за 0.1 (`+ / -`) | В git `c0ee932` (`+ / -`) | Дял от добавеното |
 |---|---|---|---|---|
-| **1. Нови тестове** | [test_009_production_wiring.py](file:///C:/Users/blagoslov333/F/PentaGem/tests/test_009_production_wiring.py) | `+496 / -0` | `+496 / -0` | ~33.4% |
-| **2. Реално CLI окабеляване** | [cli.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/cli.py) | `+491 / -41` | `+491 / -41` | ~33.0% |
-| **3. Реален 6-инструментен MCP Pipe сървър** | [mcp_pipe.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/mcp_pipe.py) | `+247 / -28` | `+247 / -28` | ~16.6% |
-| **4. Реални контролни команди + бъг фикс** | [control_service.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/control_service.py) | `+91 / -13` | `+91 / -13` | ~6.1% |
-| **5. Пренаписване на самия HITL наръчник** | [HITL_RUNBOOK_010_011.md](file:///C:/Users/blagoslov333/F/PentaGem/docs/HITL_RUNBOOK_010_011.md) | `+58..68 / -159` *(480→379L)* | `+379 / -0` | **62% от `-256` са оттук** |
-| **6. Липсващи hook функции + DPAPI ключ + JSON** | [hooks.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/hooks.py), [hooks.json](file:///C:/Users/blagoslov333/F/PentaGem/plugin/hooks.json) | `+60 / -1` | `+60 / -1` | ~4.0% |
-| **7. Критичен бъг фикс на атестацията в 3 моста** | [notebook_sync.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/notebook_sync.py), [notebook_studio.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/notebook_studio.py), [gemini_app_bridge.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/gemini_app_bridge.py) | `+26 / -12` | `+26 / -12` | ~1.7% |
-| **8. YAML фикс + пакетна инсталация** | [nightly_runner.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/nightly_runner.py), [pyproject.toml](file:///C:/Users/blagoslov333/F/PentaGem/pyproject.toml), [.gitignore](file:///C:/Users/blagoslov333/F/PentaGem/.gitignore) | `+7 / -2` | `+7 / -2` | ~0.5% |
+| **1. Нови тестове** | `tests/test_009_production_wiring.py` | `+496 / -0` | `+496 / -0` | ~33.4% |
+| **2. Реално CLI окабеляване** | `pentagem/cli.py` | `+491 / -41` | `+491 / -41` | ~33.0% |
+| **3. Реален 6-инструментен MCP Pipe сървър** | `pentagem/mcp_pipe.py` | `+247 / -28` | `+247 / -28` | ~16.6% |
+| **4. Реални контролни команди + бъг фикс** | `pentagem/control_service.py` | `+91 / -13` | `+91 / -13` | ~6.1% |
+| **5. Пренаписване на самия HITL наръчник** | `docs/HITL_RUNBOOK_010_011.md` | `+58..68 / -159` *(480→379L)* | `+379 / -0` | **62% от `-256` са оттук** |
+| **6. Липсващи hook функции + DPAPI ключ + JSON** | `pentagem/hooks.py`, `plugin/hooks.json` | `+60 / -1` | `+60 / -1` | ~4.0% |
+| **7. Критичен бъг фикс на атестацията в 3 моста** | `pentagem/notebook_sync.py`, `pentagem/notebook_studio.py`, `pentagem/gemini_app_bridge.py` | `+26 / -12` | `+26 / -12` | ~1.7% |
+| **8. YAML фикс + пакетна инсталация** | `pentagem/nightly_runner.py`, `pyproject.toml`, `.gitignore` | `+7 / -2` | `+7 / -2` | ~0.5% |
 
-> **Забележка за `pentagem/cutover.py`:** Макар да беше споменат в Секция 0 на наръчника, [cutover.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/cutover.py) **не е променян** и не е сред 13-те файла, защото логиката му за одит на токените, `--verify`, `--apply` и `--rollback` вече работеше чисто, а изключването на старите плъгини умишлено не се автоматизира с код (забранено е да се редактира `~/.gemini/config/config.json` директно).
+> **Забележка за `pentagem/cutover.py`:** Макар да беше споменат в Секция 0 на наръчника, `pentagem/cutover.py` **не е променян** и не е сред 13-те файла, защото логиката му за одит на токените, `--verify`, `--apply` и `--rollback` вече работеше чисто, а изключването на старите плъгини умишлено не се автоматизира с код (забранено е да се редактира `~/.gemini/config/config.json` директно).
 
 ---
 
@@ -81,9 +81,9 @@
 
 ### 2) Илюзията на „зелените 3× тестове с фейкове“
 Твоето изискване всеки модул да минава **3 пъти подред** гарантира, че тестовете не са нестабилни (flaky), но **не може да хване дупки, които самите тестове умишлено заобикалят**:
-- В [test_008_bridges_control.py](file:///C:/Users/blagoslov333/F/PentaGem/tests/test_008_bridges_control.py) (редове 87, 159, 218, 244) четирите услуги бяха тествани с **`attestation=None`** → блокът с `self._attestation.verify(...)` не се изпълни нито веднъж и грешното име на метода остана скрито 100%.
+- В `tests/test_008_bridges_control.py` (редове 87, 159, 218, 244) четирите услуги бяха тествани с **`attestation=None`** → блокът с `self._attestation.verify(...)` не се изпълни нито веднъж и грешното име на метода остана скрито 100%.
 - В същия файл (редове 281–285) за `quota_status`, `quota_reset`, `airgap_status`, `daemon_health` тестът проверяваше единствено `assert r.status == "ok"` — кухата заглушка минаваше 3 от 3 пъти.
-- В [test_009_mcp_cli_cutover.py](file:///C:/Users/blagoslov333/F/PentaGem/tests/test_009_mcp_cli_cutover.py) `cli.main` беше тестван само за `wait` (редове 129, 142) — **нито веднъж** за `auth`, `daemon`, `quota`, `airgap` или `nightly` → ред 122 с фалшивото `{"status": "ok"}` мина без проблем.
+- В `tests/test_009_mcp_cli_cutover.py` `cli.main` беше тестван само за `wait` (редове 129, 142) — **нито веднъж** за `auth`, `daemon`, `quota`, `airgap` или `nightly` → ред 122 с фалшивото `{"status": "ok"}` мина без проблем.
 - В същия файл (ред 25) на `McpPipeServer` му беше подаден `fake_handler`, вместо да се тества истинското свързване в `serve_mcp_pipe()`.
 - В същия файл (ред 163) тестът за `NightlyRunner` записа файл `nightly_queue.json` с `json.dumps(...)`, вместо истински `.yaml` → грешният `json.loads` мина чисто.
 - В същия файл (редове 199–206) тестът проверяваше само дали `plugin/hooks.json` **съществува** (`assert exists()`), без да чете съдържанието му или да пробва да извика функциите.
@@ -100,28 +100,28 @@
 
 | # | Файл | Ход 0.1 (`+ / -`) | Git `c0ee932` (`+ / -`) | Категория |
 |---|---|---|---|---|
-| 1 | [cli.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/cli.py) | `+491 / -41` | `+491 / -41` | Пълна CLI имплементация (Секция 0.1) |
-| 2 | [test_009_production_wiring.py](file:///C:/Users/blagoslov333/F/PentaGem/tests/test_009_production_wiring.py) | `+496 / -0` | `+496 / -0` | Нови интеграционни тестове (TDD) |
-| 3 | [HITL_RUNBOOK_010_011.md](file:///C:/Users/blagoslov333/F/PentaGem/docs/HITL_RUNBOOK_010_011.md) | `+58..68 / -159` | `+379 / -0` | Обновяване на твоя наръчник |
-| 4 | [mcp_pipe.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/mcp_pipe.py) | `+247 / -28` | `+247 / -28` | MCP сървър + Win32 сигурност (Секция 0.2) |
-| 5 | [control_service.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/control_service.py) | `+91 / -13` | `+91 / -13` | Реални контролни операции + бъг фикс |
-| 6 | [hooks.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/hooks.py) | `+51 / -0` | `+51 / -0` | Липсващи hook функции + DPAPI HMAC ключ |
-| 7 | [hooks.json](file:///C:/Users/blagoslov333/F/PentaGem/plugin/hooks.json) | `+9 / -1` | `+9 / -1` | Пълна декларация на 3-те куки (Секция 0.3) |
-| 8 | [notebook_sync.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/notebook_sync.py) | `+9 / -4` | `+9 / -4` | Бъг фикс на `verify_and_authorize` |
-| 9 | [notebook_studio.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/notebook_studio.py) | `+9 / -4` | `+9 / -4` | Бъг фикс на `verify_and_authorize` |
-| 10 | [gemini_app_bridge.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/gemini_app_bridge.py) | `+8 / -4` | `+8 / -4` | Бъг фикс на `verify_and_authorize` |
-| 11 | [nightly_runner.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/nightly_runner.py) | `+3 / -2` | `+3 / -2` | YAML парсване вместо само JSON |
-| 12 | [pyproject.toml](file:///C:/Users/blagoslov333/F/PentaGem/pyproject.toml) | `+3 / -0` | `+3 / -0` | Фикс за `pip install -e .` |
-| 13 | [.gitignore](file:///C:/Users/blagoslov333/F/PentaGem/.gitignore) | `+1 / -0` | `+1 / -0` | Игнориране на `*.egg-info/` |
+| 1 | `pentagem/cli.py` | `+491 / -41` | `+491 / -41` | Пълна CLI имплементация (Секция 0.1) |
+| 2 | `tests/test_009_production_wiring.py` | `+496 / -0` | `+496 / -0` | Нови интеграционни тестове (TDD) |
+| 3 | `docs/HITL_RUNBOOK_010_011.md` | `+58..68 / -159` | `+379 / -0` | Обновяване на твоя наръчник |
+| 4 | `pentagem/mcp_pipe.py` | `+247 / -28` | `+247 / -28` | MCP сървър + Win32 сигурност (Секция 0.2) |
+| 5 | `pentagem/control_service.py` | `+91 / -13` | `+91 / -13` | Реални контролни операции + бъг фикс |
+| 6 | `pentagem/hooks.py` | `+51 / -0` | `+51 / -0` | Липсващи hook функции + DPAPI HMAC ключ |
+| 7 | `plugin/hooks.json` | `+9 / -1` | `+9 / -1` | Пълна декларация на 3-те куки (Секция 0.3) |
+| 8 | `pentagem/notebook_sync.py` | `+9 / -4` | `+9 / -4` | Бъг фикс на `verify_and_authorize` |
+| 9 | `pentagem/notebook_studio.py` | `+9 / -4` | `+9 / -4` | Бъг фикс на `verify_and_authorize` |
+| 10 | `pentagem/gemini_app_bridge.py` | `+8 / -4` | `+8 / -4` | Бъг фикс на `verify_and_authorize` |
+| 11 | `pentagem/nightly_runner.py` | `+3 / -2` | `+3 / -2` | YAML парсване вместо само JSON |
+| 12 | `pyproject.toml` | `+3 / -0` | `+3 / -0` | Фикс за `pip install -e .` |
+| 13 | `.gitignore` | `+1 / -0` | `+1 / -0` | Игнориране на `*.egg-info/` |
 
 ---
 
-### 4.1 [pentagem/cli.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/cli.py) (`+491 / -41`)
+### 4.1 `pentagem/cli.py` (`+491 / -41`)
 - **Какво точно е направено:** Премахнат е ред 122 (`out.write(json.dumps({"command": args.command, "status": "ok"}) + "\n")`) и на негово място са написани пълните флагове на командния ред и 5 реални функции-изпълнители: `_handle_auth` (`auth google` с PKCE, `--interactive` вход и DPAPI запечатване + `auth chrome` без debugging портове), `_handle_daemon` (`start` със `serve_mcp_pipe`, `stop` по PID файл и `status` с брой живи GPU наеми от `WalSagaStore`), `_handle_quota` (`status`/`reset` през `AutoQuotaPacer`), `_handle_airgap` (`sign`/`verify` през `AirgapPolicyLoader`) и `_handle_nightly` (`sign`/`run` през `NightlyTicketManager` и `NightlyRunner`), плюс `--extra-rules-dir` и `token_audit` изход в `cutover --verify`. Добавени са и параметри в `main(...)` за подаване на тестови адаптери.
 - **Защо е било нужно:** Без тези 491 реда нито една от CLI командите, които трябваше да пуснеш в `HITL 010` (`pentagem-cli auth google`, `auth chrome`, `daemon`, `quota`, `airgap`, `nightly`), не работеше — всичките само печатаха фалшиво `{"status": "ok"}` и приключваха без да пипнат нищо.
 - **Защо не е направено в билда (`009`):** Swarm работникът (`mcp-cli-009` на `gemini-4-hydrogen-low`) свърза само `wait` и `cutover`, остави всички останали команди на 1 ред заглушка, а `tests/test_009_mcp_cli_cutover.py` нито веднъж не извика `cli.main` с тези подкоманди.
 
-### 4.2 [tests/test_009_production_wiring.py](file:///C:/Users/blagoslov333/F/PentaGem/tests/test_009_production_wiring.py) (`+496 / -0`)
+### 4.2 `tests/test_009_production_wiring.py` (`+496 / -0`)
 - **Какво точно е направено:** Създаден е изцяло нов тестов файл с 5 интеграционни behavior-driven теста:
   1. Проверка, че реалният `ContextAttestationVerifier` работи с валидни подписи и блокира подправени подписи във всички 4 услуги (`ControlService`, `NotebookSyncService`, `NotebookStudioService`, `GeminiAppBridgeService`);
   2. Проверка, че `plugin/hooks.json` декларира 3-те събития и реално се изпълняват `load_or_create_host_hmac_key`, `session_start`, `pre_invocation`, `pre_tool_use`;
@@ -131,12 +131,12 @@
 - **Защо е било нужно:** За да има реален тест, който гарантира, че сглобените части работят заедно без гърмене и заглушки, както и да се спази твоето правило всяко ново парче код да минава TDD и 3× проверка. Този файл сам дава **33.4%** от всички нови редове.
 - **Защо не е направено в билда (`008`/`009`):** Старите тестове в `008` и `009` проверяваха отделните парчета изолирано с `attestation=None`, `fake_handler` и `.json` вместо `.yaml`, без нито един общ интеграционен тест на сглобката.
 
-### 4.3 [docs/HITL_RUNBOOK_010_011.md](file:///C:/Users/blagoslov333/F/PentaGem/docs/HITL_RUNBOOK_010_011.md) (`+58..68 / -159` в хода; `+379 / -0` в git `c0ee932`)
+### 4.3 `docs/HITL_RUNBOOK_010_011.md` (`+58..68 / -159` в хода; `+379 / -0` в git `c0ee932`)
 - **Какво точно е направено:** Преработен е съществуващият на диска 480-редов наръчник до 379 реда: изтрити са старото предупреждение в Секция 0 за заглушките, готовият промпт за поправка и дългите временни Python скрипт-заобикалки за `auth google`, `auth chrome`, `nightly` и `cutover` (`-159` реда), като на тяхно място са сложени кратките реални `pentagem-cli` команди и новият статус с `60 passed`.
 - **Защо е било нужно:** След като CLI-то и куките бяха оправени, старите инструкции в наръчника станаха неверни и те караха да пишеш дълги ръчни Python скриптове вместо една команда `pentagem-cli ...`.
 - **Защо не е направено в билда (`001`–`009`):** Наръчникът не е бил част от задачите `001`–`009` — написах го по твое искане след края на AFK билда, а в този ход го обнових веднага след окабеляването.
 
-### 4.4 [pentagem/mcp_pipe.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/mcp_pipe.py) (`+247 / -28`)
+### 4.4 `pentagem/mcp_pipe.py` (`+247 / -28`)
 - **Какво точно е направено:**
   1. Добавена е фабриката `build_default_mcp_server(...)`, която сглобява локалните хранилища и услуги (`NvmeCasStore`, `AssetCacheService`, `WalSagaStore`, `AutoQuotaPacer`, `NightlyTicketManager`, `AirgapPolicyLoader`, `ContextAttestationVerifier` с DPAPI ключ и `ControlService`);
   2. Свързани са реално `bridge_asset_lookup` и `pentagem_control`; за 4-те облачни инструмента (`bridge_notebook_sync`, `bridge_notebook_studio`, `bridge_gemini_app`, `bridge_colab_compute`) се проверяват атестацията и локалният кеш (`Cache-Before-Gate`), и ако няма жив облачен адаптер, сървърът връща честна грешка `AUTH_REQUIRED` (`zero_paid_api_cost=True`) вместо старата заглушка `_default_handler` (`{"ok": True}`);
@@ -144,7 +144,7 @@
 - **Защо е било нужно:** Без това демонът `pentagemd` (1) отговаряше с фалшиво `{"ok": True}` на всяка заявка, (2) отваряше Named Pipe без SID DACL защита, и (3) умираше веднага след приключване на първия клиент.
 - **Защо не е направено в билда (`009`):** Работникът в `009` написа само протоколната рамка `McpPipeServer` и минимална еднократна функция `serve_mcp_pipe()`, а тестът му подаде `fake_handler` и изобщо не пусна default сървъра.
 
-### 4.5 [pentagem/control_service.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/control_service.py) (`+91 / -13`)
+### 4.5 `pentagem/control_service.py` (`+91 / -13`)
 - **Какво точно е направено:**
   1. На ред 67 е поправен crash бъгът `self._attestation.verify(...)` → `self._attestation.verify_and_authorize(...)` с пълните аргументи (`workspace_root`, `_trusted_ctx`, `target_surface=None`);
   2. Добавени са `airgap_loader` и `wal_store` в `__init__`;
@@ -152,44 +152,44 @@
 - **Защо е било нужно:** Старият код щеше да гръмне с `AttributeError` при първото реално извикване с атестация, а `quota_status` / `quota_reset` / `airgap_status` / `daemon_health` не правеха абсолютно нищо реално.
 - **Защо не е направено в билда (`008`):** Работникът `bridges-008` прие `quota_pacer` и `nightly_manager` в конструктора на класа, но забрави да ги извика в `handle()`, обърка името на метода на атестатора и написа тест само за `assert r.status == "ok"` без `attestation`.
 
-### 4.6 [pentagem/hooks.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/hooks.py) (`+51 / -0`)
+### 4.6 `pentagem/hooks.py` (`+51 / -0`)
 - **Какво точно е направено:** Добавени са:
   - `load_or_create_host_hmac_key(...)` — зарежда 32-байтовия HMAC ключ от Windows DPAPI файла `~/.pentagem/attestation_hmac.dpapi` (или генерира и запечатва нов чрез DPAPI, без plaintext на диска);
   - `_default_dispatcher()` и 3-те функции на ниво модул: `session_start`, `pre_invocation`, `pre_tool_use`, които делегират към `HookDispatcher`.
 - **Защо е било нужно:** `plugin/hooks.json` сочеше към `pentagem.hooks:pre_tool_use`, но в `pentagem/hooks.py` **нямаше нито една функция на ниво модул** (имаше само класа `HookDispatcher`), нито код, който да пази HMAC ключа между извикванията на Antigravity.
 - **Защо не е направено в билда (`002`/`009`):** Задачата `002` описваше интерфейса само като методи на класа `HookDispatcher.handle_*`. Когато `009` писа `hooks.json` (`pentagem.hooks:pre_tool_use`), работникът не провери дали тази функция съществува в `hooks.py`.
 
-### 4.7 [plugin/hooks.json](file:///C:/Users/blagoslov333/F/PentaGem/plugin/hooks.json) (`+9 / -1`)
+### 4.7 `plugin/hooks.json` (`+9 / -1`)
 - **Какво точно е направено:** Единичният стар запис `"event": "pre_tool_use"` е заменен с трите реални Antigravity събития: `SessionStart` (`pentagem.hooks:session_start`), `PreInvocation` (`pentagem.hooks:pre_invocation`) и `PreToolUse` (`pentagem.hooks:pre_tool_use`).
 - **Защо е било нужно:** Без `SessionStart` и `PreInvocation` (и с грешен малък регистър `pre_tool_use`), защитата от безкрайни продължения (`<= 12`) и инициализацията на сесията нямаше да се пускат от Antigravity.
 - **Защо не е направено в билда (`009`):** Работникът в `009` сложи минимален 8-редов шаблон, а тестът провери само дали файлът съществува на диска.
 
-### 4.8 [pentagem/notebook_sync.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/notebook_sync.py) (`+9 / -4`)
+### 4.8 `pentagem/notebook_sync.py` (`+9 / -4`)
 - **Какво точно е направено:** На ред 131 от `789b203` несъществуващото извикване `self._attestation.verify(...)` е поправено на реалния метод `self._attestation.verify_and_authorize(...)` с точен речник `args` (`workspace_root`, `_trusted_ctx`), `target_surface="notebook"` и `target_id=notebook_id`.
 - **Защо е било нужно:** Чист crash bug (`AttributeError`) — при първото реално извикване с атестация щеше да срине `bridge_notebook_sync`.
 - **Защо не е направено в билда (`008`):** `bridges-008` изписа по памет грешно име на метода от модула `002` (`verify` вместо `verify_and_authorize`), без да отвори `attestation.py`, а тестът в `008` подаде `attestation=None`.
 
-### 4.9 [pentagem/notebook_studio.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/notebook_studio.py) (`+9 / -4`)
+### 4.9 `pentagem/notebook_studio.py` (`+9 / -4`)
 - **Какво точно е направено:** Същата поправка на ред 77 от `789b203`: `self._attestation.verify(...)` → `self._attestation.verify_and_authorize(..., target_surface="notebook", target_id=notebook_id)`.
 - **Защо е било нужно:** Същият crash bug (`AttributeError`) при реална атестация за всички 8 Studio генератора.
 - **Защо не е направено в билда (`008`):** Идентична грешка от `bridges-008` и тест с `attestation=None`.
 
-### 4.10 [pentagem/gemini_app_bridge.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/gemini_app_bridge.py) (`+8 / -4`)
+### 4.10 `pentagem/gemini_app_bridge.py` (`+8 / -4`)
 - **Какво точно е направено:** Същата поправка на ред 82 от `789b203`: `self._attestation.verify(...)` → `self._attestation.verify_and_authorize(..., target_surface="gemini_app")`.
 - **Защо е било нужно:** Същият crash bug (`AttributeError`) при реална атестация за инструментите на Gemini App.
 - **Защо не е направено в билда (`008`):** Идентична грешка от `bridges-008` и тест с `attestation=None`.
 
-### 4.11 [pentagem/nightly_runner.py](file:///C:/Users/blagoslov333/F/PentaGem/pentagem/nightly_runner.py) (`+3 / -2`)
+### 4.11 `pentagem/nightly_runner.py` (`+3 / -2`)
 - **Какво точно е направено:** Заменен е `import json` + `json.loads(raw_text)` с `import yaml` + `yaml.safe_load(raw_text)`.
 - **Защо е било нужно:** Модулът `NightlyTicketManager` (от `006`) четеше `nightly_queue.yaml` като YAML (`yaml.safe_load`), докато `NightlyRunner` (от `009`) го четеше с `json.loads` — всеки обикновен `.yaml` файл щеше да гръмне с `JSONDecodeError` на нощната задача в `02:00`.
 - **Защо не е направено в билда (`009`):** Тестът `test_nightly_runner_fail_closed_and_morning_briefing` подаде файл `nightly_queue.json`, записан с `json.dumps(...)`, така че проблемът с YAML изобщо не се прояви.
 
-### 4.12 [pyproject.toml](file:///C:/Users/blagoslov333/F/PentaGem/pyproject.toml) (`+3 / -0`)
+### 4.12 `pyproject.toml` (`+3 / -0`)
 - **Какво точно е направено:** Добавена е секцията `[tool.setuptools.packages.find]` с `include = ["pentagem*"]`.
 - **Защо е било нужно:** Без тези 3 реда командата `pip install -e .` гърмеше веднага с грешка `Multiple top-level packages discovered in a flat-layout: ['specs', 'issues', 'plugin', 'spikes', 'pentagem']` и изобщо не можеха да се инсталират командите `pentagem-cli`, `pentagemd` и `pentagem-mcp-proxy`.
 - **Защо не е направено в билда (`001`–`009`):** `pyproject.toml` беше написан като минимален файл в `001`/`009`, но нито един работник не опита да инсталира пакета с `pip install -e .`.
 
-### 4.13 [.gitignore](file:///C:/Users/blagoslov333/F/PentaGem/.gitignore) (`+1 / -0`)
+### 4.13 `.gitignore` (`+1 / -0`)
 - **Какво точно е направено:** Добавен е 1 ред: `*.egg-info/`.
 - **Защо е било нужно:** Инсталацията `pip install -e .` автоматично създава папка `pentagem.egg-info/` в проекта; без това правило Git щеше да я отчита като непозната промяна или да я вкара в хранилището.
 - **Защо не е направено в билда (`001`–`009`):** Преди този ход никой не беше инсталирал пакета локално с `pip install -e .`, така че такава папка не се беше появявала.

@@ -11,7 +11,7 @@
 
 ## What to build
 
-Bootstrap the clean `pentagem` Python 3.12+ package structure and `pytest`/`ruff` baseline inside `c:\Users\blagoslov333\F\PentaGem` (with zero imports from throwaway `spikes/`). Deliver an end-to-end tracer bullet for host secret protection, headless Google Desktop PKCE OAuth, clean non-CDP Chrome authentication launch, and fail-closed per-project **Airgap Policy** enforcement:
+Bootstrap the clean `pentagem` Python 3.12+ package structure and `pytest`/`ruff` baseline inside `<repo-root>/` (with zero imports from throwaway `spikes/`). Deliver an end-to-end tracer bullet for host secret protection, headless Google Desktop PKCE OAuth, clean non-CDP Chrome authentication launch, and fail-closed per-project **Airgap Policy** enforcement:
 
 1. **Windows DPAPI Secret Store:** Encapsulate Windows `crypt32.dll` `CryptProtectData` / `CryptUnprotectData` behind an injected `DpapiBackendPort` so AFK tests run with deterministic fakes while production seals every secret and signature with per-purpose entropy and `os.replace` atomic storage. Zero plaintext token or secret files are permitted on disk.
 2. **Desktop PKCE OAuth Manager & Clean Chrome Login:** Implement PKCE OAuth authorization and token refresh requesting `drive.file`, `drive.appdata`, `notebook`, and `colaboratory` scopes with an explicit `X-Goog-User-Project` quota/billing header over an injected `OAuthHttpPort`, storing refresh tokens exclusively through `DpapiSecretStore` and rejecting any silent fallback to ambient `gcloud` ADC. Add `ChromeCleanAuthBootstrap` behind `BrowserLauncherPort` to launch Chrome with a clean isolated profile and zero `--remote-debugging-*` flags for initial interactive Google Sign-In (`pentagem-cli auth chrome`).

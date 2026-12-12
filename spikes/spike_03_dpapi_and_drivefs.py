@@ -145,7 +145,7 @@ def main() -> None:
         wrong_entropy_blocked = True
 
     drive_info = inspect_drivefs_volume("G:\\")
-    sb_bench = benchmark_nvme_second_brain(Path(r"C:\Users\blagoslov333\F\second-brain"))
+    sb_bench = benchmark_nvme_second_brain(Path(r"<workspace>/second-brain/"))
 
     report = {
         "spike": "03_dpapi_drivefs_and_nvme_second_brain",

@@ -1,0 +1,38 @@
+name: Bug Report
+description: Report a bug in PentaGem daemon, CLI, hooks, bridges, or formal specs
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Never paste `.env` contents, `credentials.json`, `.dpapi` blobs, or OAuth tokens.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and observed behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal command, CLI flags, or MCP call.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Python version, and PentaGem commit/version.
+      placeholder: |
+        - OS: Windows 11 / Ubuntu 24.04 / macOS
+        - Python: 3.12.x
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Output (Sanitized)
+      render: text

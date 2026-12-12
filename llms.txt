@@ -1,0 +1,25 @@
+# PentaGem (AI⁵)
+
+> Zero-GUI five-platform orchestration daemon uniting Antigravity, Google Drive, Google Colab, Gemini Notebook, and Gemini App with Win32 SID-DACL Named Pipes, fail-closed HMAC Context Attestation, NVMe CAS + DLP, Auto Quota Pacer, and 4 sealed PVQ Triad specs.
+
+## Canonical Docs
+
+- [README.md](README.md): Overview, Mermaid architecture, 6 Deep MCP tools, CLI commands, and 60-second quickstart.
+- [ARCHITECTURE.md](ARCHITECTURE.md): System design across Dual-Layer Zero-TCP Supervisor, fail-closed HMAC attestation, CAS/DLP, Tri-Zone Drive & Second Brain, Auto Quota Pacer, Zero-OAuth Colab Chunked Proxy Stream, and PVQ Triad specs.
+- [GLOSSARY.md](GLOSSARY.md): Canonical domain language (CAS Blob, Context Attestation, Airgap Policy, Nightly Quota Ticket, Auto Quota Pacer, Chunked Proxy Stream, Workload-Aware Fallback, Context Pack, Clean-Room Fork).
+- [SPEC_AUDIT.md](SPEC_AUDIT.md): Sealed PVQ Triad verification contract card (`specs/002`, `005`, `006`, `007`).
+- [issues/prd.md](issues/prd.md): Product Requirements Document.
+
+## Architecture Decision Records (ADRs)
+
+- [ADR 0001](docs/adr/0001-dual-layer-zero-tcp-supervisor-and-fail-closed-hmac.md): Dual-Layer Zero-TCP Supervisor and Fail-Closed Context Attestation
+- [ADR 0002](docs/adr/0002-zero-gui-6-tool-deep-mcp-and-43-plugin-atomic-cutover.md): Zero-GUI Six-Tool Deep MCP Surface and 43-Plugin Atomic Cutover
+- [ADR 0003](docs/adr/0003-auto-paced-ultra-quota-nightly-ticket-and-zero-oauth-colab.md): Auto-Paced Ultra Quota Nightly Ticket and Zero-OAuth Chunked Colab Streaming
+
+## Plugin & Formal Specs
+
+- [plugin/plugin.json](plugin/plugin.json): Antigravity plugin manifest.
+- [plugin/mcp_config.json](plugin/mcp_config.json): Stateless stdio proxy (`pentagem-mcp-proxy`) configuration.
+- [plugin/AGENTS.md](plugin/AGENTS.md): Always-on routing rule.
+- [.formal/invariants.lock](.formal/invariants.lock): Sealed formal invariant hashes.
+- [specs/](specs/): PVQ Triad formal specifications (`002`, `005`, `006`, `007`).

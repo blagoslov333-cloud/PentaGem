@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Advisory)
+    url: https://github.com/blagoslov333-cloud/pentagem/security/advisories/new
+    about: Please report security issues, secret leaks, or attestation/airgap bypasses privately.

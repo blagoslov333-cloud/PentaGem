@@ -6,8 +6,8 @@ import ctypes
 import hashlib
 import os
 import tempfile
-from ctypes import wintypes
 from pathlib import Path
+from typing import Any
 
 from pentagem.ports import DpapiBackendPort
 
@@ -16,16 +16,22 @@ class SecretTamperError(Exception):
     """Raised when DPAPI unsealing fails due to tampering or wrong purpose."""
 
 
-class _DataBlob(ctypes.Structure):
-    _fields_ = [
-        ("cbData", wintypes.DWORD),
-        ("pbData", ctypes.POINTER(ctypes.c_byte)),
-    ]
+def _data_blob_cls() -> type[ctypes.Structure]:
+    from ctypes import wintypes
+
+    class _DataBlob(ctypes.Structure):
+        _fields_ = [
+            ("cbData", wintypes.DWORD),
+            ("pbData", ctypes.POINTER(ctypes.c_byte)),
+        ]
+
+    return _DataBlob
 
 
-def _make_blob(data: bytes) -> tuple[_DataBlob, ctypes.Array[ctypes.c_byte]]:
+def _make_blob(data: bytes) -> tuple[Any, ctypes.Array[ctypes.c_byte]]:
+    blob_cls = _data_blob_cls()
     buf = (ctypes.c_byte * len(data)).from_buffer_copy(data)
-    blob = _DataBlob(cbData=len(data), pbData=ctypes.cast(buf, ctypes.POINTER(ctypes.c_byte)))
+    blob = blob_cls(cbData=len(data), pbData=ctypes.cast(buf, ctypes.POINTER(ctypes.c_byte)))
     return blob, buf
 
 
@@ -37,9 +43,10 @@ class WindowsDpapiBackend:
     def protect(self, plaintext: bytes, entropy: bytes) -> bytes:
         crypt32 = ctypes.windll.crypt32
         kernel32 = ctypes.windll.kernel32
+        blob_cls = _data_blob_cls()
         in_blob, _in_buf = _make_blob(plaintext)
         ent_blob, _ent_buf = _make_blob(entropy)
-        out_blob = _DataBlob()
+        out_blob = blob_cls()
 
         ok = crypt32.CryptProtectData(
             ctypes.byref(in_blob),
@@ -60,9 +67,10 @@ class WindowsDpapiBackend:
     def unprotect(self, ciphertext: bytes, entropy: bytes) -> bytes:
         crypt32 = ctypes.windll.crypt32
         kernel32 = ctypes.windll.kernel32
+        blob_cls = _data_blob_cls()
         in_blob, _in_buf = _make_blob(ciphertext)
         ent_blob, _ent_buf = _make_blob(entropy)
-        out_blob = _DataBlob()
+        out_blob = blob_cls()
 
         ok = crypt32.CryptUnprotectData(
             ctypes.byref(in_blob),

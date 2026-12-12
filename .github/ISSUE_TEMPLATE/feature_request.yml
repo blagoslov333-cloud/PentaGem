@@ -1,0 +1,17 @@
+name: Feature Request
+description: Propose an enhancement to PentaGem orchestration, CLI, or verification
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: What capability or workflow would you like to add or improve?
+    validations:
+      required: true
+  - type: textarea
+    id: invariants
+    attributes:
+      label: Security & Invariant Considerations
+      description: How does this preserve zero-TCP Chrome, fail-closed attestation, Airgap/DLP, and quota reserve guarantees?
