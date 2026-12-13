@@ -1,16 +1,31 @@
 {
-  "hooks": [
-    {
-      "event": "SessionStart",
-      "handler": "pentagem.hooks:session_start"
-    },
-    {
-      "event": "PreInvocation",
-      "handler": "pentagem.hooks:pre_invocation"
-    },
-    {
-      "event": "PreToolUse",
-      "handler": "pentagem.hooks:pre_tool_use"
-    }
-  ]
+  "pentagem": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python -m pentagem.hooks --event session_start",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python -m pentagem.hooks --event pre_invocation",
+        "timeout": 10
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^(call_mcp_tool|mcp_pentagem_.*|bridge_.*|pentagem_control|write_file|edit_file|read_file|run_command)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -m pentagem.hooks --event pre_tool_use",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
 }

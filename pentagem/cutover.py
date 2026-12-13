@@ -2,11 +2,42 @@
 
 from __future__ import annotations
 
+import json
+import re
 import shutil
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
+
+_FRONTMATTER_RE = re.compile(r"^---\s*\r?\n(.*?)\r?\n---", re.DOTALL)
+_ALWAYS_ON_TRIGGERS = frozenset({"", "always_on", "always"})
+
+
+def _is_always_on_rule(text: str) -> bool:
+    """Return True unless YAML frontmatter marks the rule as conditional (not always_on)."""
+    match = _FRONTMATTER_RE.match(text)
+    if not match:
+        return True
+    for line in match.group(1).splitlines():
+        if line.strip().lower().startswith("trigger:"):
+            trig = line.split(":", 1)[1].strip().strip("\"'").lower()
+            return trig in _ALWAYS_ON_TRIGGERS
+    return True
+
+
+def _has_command_hooks(entries: Any) -> bool:
+    if not isinstance(entries, list) or not entries:
+        return False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("type") == "command" and str(entry.get("command", "")).strip():
+            return True
+        nested = entry.get("hooks")
+        if isinstance(nested, list) and _has_command_hooks(nested):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -47,9 +78,17 @@ class CutoverManager:
 
     def measure_always_on_rule_tokens(self, rules_paths: Sequence[Path]) -> RuleTokenAudit:
         total_chars = 0
+        seen: set[Path] = set()
         for p in rules_paths:
-            if p.exists():
-                total_chars += len(p.read_text(encoding="utf-8"))
+            if not p.is_file():
+                continue
+            resolved = p.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            text = p.read_text(encoding="utf-8", errors="replace")
+            if _is_always_on_rule(text):
+                total_chars += len(text)
         # Conservative ~4 chars/token estimate
         est_tokens = (total_chars + 3) // 4
         return RuleTokenAudit(
@@ -64,14 +103,25 @@ class CutoverManager:
             "plugin.json",
             "mcp_config.json",
             "hooks.json",
-            "AGENTS.md",
+            "rules/AGENTS.md",
             "skills/pentagem/SKILL.md",
         )
         for rel in required:
             if not (self._plugin_source / rel).exists():
                 issues.append(f"Missing plugin file: {rel}")
 
-        rules = [self._plugin_source / "AGENTS.md", *extra_rules]
+        hooks_path = self._plugin_source / "hooks.json"
+        if hooks_path.is_file():
+            try:
+                hooks_cfg = json.loads(hooks_path.read_text(encoding="utf-8"))
+                section = hooks_cfg.get("pentagem") if isinstance(hooks_cfg, dict) else None
+                for evt in ("SessionStart", "PreInvocation", "PreToolUse"):
+                    if not isinstance(section, dict) or not _has_command_hooks(section.get(evt)):
+                        issues.append(f"Invalid or missing command hook for {evt} in hooks.json")
+            except (OSError, json.JSONDecodeError) as exc:
+                issues.append(f"Invalid hooks.json: {exc}")
+
+        rules = [self._plugin_source / "rules" / "AGENTS.md", *extra_rules]
         audit = self.measure_always_on_rule_tokens(rules)
         if not audit.within_budget:
             issues.append(f"Token budget exceeded: {audit.total_tokens} >= {audit.budget}")

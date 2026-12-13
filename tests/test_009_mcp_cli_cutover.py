@@ -224,15 +224,29 @@ def test_cutover_token_budget_and_temp_dir_apply_rollback(tmp_path: Path) -> Non
         "plugin.json",
         "mcp_config.json",
         "hooks.json",
-        "AGENTS.md",
+        "rules/AGENTS.md",
         "skills/pentagem/SKILL.md",
     ):
         assert (plugin_dir / rel).exists(), f"Missing {rel}"
 
     mgr = CutoverManager(plugin_source=plugin_dir)
-    audit = mgr.measure_always_on_rule_tokens([plugin_dir / "AGENTS.md"])
-    assert audit.total_tokens < 10_000
-    assert audit.within_budget is True
+    plan = mgr.verify_readiness()
+    assert plan.ready is True
+    assert plan.issues == []
+    assert plan.token_audit.total_tokens < 10_000
+    assert plan.token_audit.within_budget is True
+
+    # Conditional rules (trigger: model_decision / glob) are excluded from always-on budget
+    cond_md = tmp_path / "model_dec.md"
+    cond_md.write_text("---\ntrigger: model_decision\n---\n" + ("x" * 50_000), encoding="utf-8")
+    glob_md = tmp_path / "glob_rule.md"
+    glob_md.write_text("---\ntrigger: glob\n---\n" + ("y" * 50_000), encoding="utf-8")
+    always_md = tmp_path / "always.md"
+    always_md.write_text("# Always on\nStay concise.\n", encoding="utf-8")
+    plan_with_cond = mgr.verify_readiness(extra_rules=[cond_md, glob_md, always_md])
+    assert plan_with_cond.ready is True
+    assert plan_with_cond.token_audit.within_budget is True
+    assert plan_with_cond.token_audit.total_tokens < 500
 
     target_root = tmp_path / "gemini_home"
     target_root.mkdir()
@@ -243,6 +257,7 @@ def test_cutover_token_budget_and_temp_dir_apply_rollback(tmp_path: Path) -> Non
     apply_res = mgr.apply_or_rollback("apply", dry_run=False, target_root=target_root)
     assert apply_res.applied is True
     assert (target_root / "plugins" / "pentagem" / "plugin.json").exists()
+    assert (target_root / "plugins" / "pentagem" / "rules" / "AGENTS.md").exists()
 
     rb_res = mgr.apply_or_rollback("rollback", dry_run=False, target_root=target_root)
     assert rb_res.rolled_back is True

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import argparse
 import copy
+import json
 import re
 import secrets
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 from pentagem.attestation import sign_trusted_context
 from pentagem.dpapi import DpapiSecretStore
@@ -72,7 +75,14 @@ class HookDispatcher:
 
         tool_name = str(event.get("toolName", ""))
         is_call_mcp = tool_name == "call_mcp_tool"
-        is_eager_pentagem = tool_name.startswith(("mcp_pentagem_", "bridge_"))
+        is_eager_pentagem = tool_name.startswith(("mcp_pentagem_", "bridge_", "pentagem_control"))
+
+        if is_call_mcp and isinstance(args, dict):
+            server_name = str(args.get("ServerName", "")).strip().lower()
+            if server_name and not (
+                server_name == "pentagem" or server_name.startswith(("pentagem_", "pentagem-"))
+            ):
+                return {"decision": "allow"}
 
         if not (is_call_mcp or is_eager_pentagem):
             return {"decision": "allow"}
@@ -150,3 +160,50 @@ def pre_tool_use(
 ) -> dict[str, Any]:
     """Module-level Antigravity PreToolUse hook entrypoint."""
     return (dispatcher or _default_dispatcher()).handle_pre_tool_use(event)
+
+
+def _read_hook_payload(stdin: TextIO | None) -> dict[str, Any]:
+    if stdin is not None:
+        raw = stdin.read()
+    else:
+        raw = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+    if not raw.strip():
+        return {}
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    stdin: TextIO | None = None,
+    stdout: TextIO | None = None,
+    dispatcher: HookDispatcher | None = None,
+) -> int:
+    """Antigravity command-hook CLI runner (`python -m pentagem.hooks --event ...`)."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--event", required=True)
+    ns, _ = parser.parse_known_args(argv)
+    event_name = str(ns.event).strip().lower()
+    payload = _read_hook_payload(stdin)
+
+    if event_name == "session_start":
+        response = session_start(payload, dispatcher=dispatcher)
+    elif event_name == "pre_invocation":
+        response = pre_invocation(payload, dispatcher=dispatcher)
+    elif event_name == "pre_tool_use":
+        response = pre_tool_use(payload, dispatcher=dispatcher)
+    else:
+        response = {}
+
+    out = stdout or sys.stdout
+    out.write(json.dumps(response) + "\n")
+    out.flush()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

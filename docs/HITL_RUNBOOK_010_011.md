@@ -1,50 +1,27 @@
 # PentaGem (AI⁵) — Проверка на състоянието и HITL Наръчник за Слайсове `010` и `011`
 
-> **Текущ статус (`010`):** Стъпки **1.1 → 1.2 → 1.3 → 1.4а → 1.5 → 1.6 → 1.7** и **Фаза B2** (`pentagem-cdp-supervisor` + CDP адаптерите) са завършени. Остава само **Стъпка 1.4б** (живата проверка на Chrome за 0 TCP порта и 0 кражба на фокус) и затваряне на `010` (**Стъпка 1.8**) преди `011`.
+> **Текущ статус:** **Issue `010` е затворен** (`3660575` → `issues/done/`), а **Pre-`011`** (Antigravity `plugin/rules/AGENTS.md`, command `plugin/hooks.json` и always-on rule одит `< 10,000`) е напълно завършен. **Issue `011`** е отблокиран и готов за изпълнение (Стъпки `2.1` → `2.6`).
 
 ---
 
 ## Къде сме точно в момента (Проверено състояние на репото и машината)
 
-### Готово (AFK + завършени HITL стъпки от `010`)
-- [x] **Всички 9 AFK слайса (`001`–`009`)** са завършени и преместени в `issues/done`.
+### Готово (AFK + `010` затворен в `issues/done/` + Pre-`011`)
+- [x] **Всички 9 AFK слайса (`001`–`009`) + `010` (`3660575`)** са завършени и преместени в `issues/done`.
 - [x] **Секция 0, т.1 (`c0ee932`):** CLI командите са свързани (`pentagem/cli.py`, `pentagem/hooks.py`, `pentagem/nightly_runner.py`, 4-те услуги), а `pentagem-cli.exe`, `pentagemd.exe`, `pentagem-mcp-proxy.exe` и `pentagem-cdp-supervisor.exe` са в PATH.
-- [x] **Секция 0, т.2 (`8c28b7b` — Вариант 1 / Фаза A + B1) + OAuth (`68a5900`) + Фаза B2:** Закален 64-битов `pentagemd` Named Pipe сървър (`pentagem/mcp_pipe.py`), 53-редов `stdio` proxy (`pentagem/mcp_proxy.py`), REST адаптери (`pentagem/adapters_rest.py`), **отделен Zero-TCP CDP Supervisor** (`pentagem/adapters_cdp.py`, `\\.\pipe\pentagem_cdp`, Win32 `CreateProcessW` + FD 3/4 pipe + `SW_SHOWMINNOACTIVE`), DPAPI Desktop `client_secret` и `127.0.0.1:8765/callback` сървър.
-- [x] **Стъпки 1.1 → 1.4а & 1.5 → 1.7 на живо (`010`):**
-  - `trigem-distillery-2026` с активирани `drive`, `notebook`, `colaboratory` API (`$0` billing protection).
-  - `oauth_token.dpapi` (998 B, `0` plaintext токени) и чист `chrome-profile` в `%USERPROFILE%\.pentagem\`.
-  - Жив `pentagemd` демон (`\\.\pipe\pentagem_mcp`, `0` TCP портове), жив `Notebook v1` тест (`10` notebooks) и `AutoQuotaPacer` (`available_cu=900`, `reserve_floor_cu=300`).
-  - Създадени и проверени `G:\My Drive\Penta_OS\` зони (`G:\My Drive\PentaGem (AI⁵)\` е непокътната), подписан `nightly_queue.yaml`, генериран `Morning_Briefing_20261213.md` и регистрирана задача `PentaGem_Nightly_0200_AFK` (`Ready` за `02:00`).
+- [x] **Секция 0, т.2 + Фаза B2 (`68e0f0b`):** Закален 64-битов `pentagemd` (`pentagem/mcp_pipe.py`), `stdio` proxy (`pentagem/mcp_proxy.py`), REST (`pentagem/adapters_rest.py`), **отделен Zero-TCP CDP Supervisor** (`pentagem/adapters_cdp.py`, `\\.\pipe\pentagem_cdp`), DPAPI Desktop `client_secret` и `127.0.0.1:8765/callback`.
+- [x] **Pre-`011` Antigravity формат:** Правилата са преместени в `plugin/rules/AGENTS.md`, `plugin/hooks.json` използва `"type": "command"` (`python -m pentagem.hooks --event ...`), `plugin/plugin.json` е с чистите полета, а `CutoverManager` мери само `always_on` правилата (`< 10,000` токена, без да брои условните `model_decision`/`glob` правила).
+- [x] **Issue `010` проверен на живо и затворен:** `trigem-distillery-2026`, `oauth_token.dpapi`, `chrome-profile`, `pentagemd`, жив `pentagem-cli cdp start` + `open-tab` (`0` TCP портове, `--remote-debugging-pipe`), `Notebook v1`, `AutoQuotaPacer`, `G:\My Drive\Penta_OS\` и `PentaGem_Nightly_0200_AFK` (`Ready`).
 
-### Все още остава да се завърши
-- [ ] **Issue `010` финал (`1.4б` → `1.8`):** Жива проверка на `pentagem-cdp-supervisor` (0 слушащи CDP TCP портове, `--remote-debugging-pipe`, `0` кражба на фокус) и преместване на `010` в `issues/done/`.
-- [ ] **Преди `011` (AFK):** Преместване на правилата в `plugin/rules/AGENTS.md`, command-формат на `plugin/hooks.json` и сваляне на rule токените под `< 10,000`.
-- [ ] **Issue `011` (`issues/011-hitl-atomic-43-plugin-cutover.md`):** Cutover `--verify`, snapshot, `--dry-run`, одобрен `--apply`, превключване в Plugins Manager (`pentagem` ON, `trigem` + `colab-mcp` OFF) и пост-cutover одит.
+### Остава да се завърши (само Issue `011`)
+- [ ] **Issue `011` (`issues/011-hitl-atomic-43-plugin-cutover.md`):** Snapshot (`2.2`) → одобрен `--apply` (`2.3`) → превключване в Plugins Manager (`pentagem` ON, `trigem` + `colab-mcp` OFF) → пост-cutover одит (`2.4`) → затваряне на `011` (`2.6`).
 
 ---
 
-## Важни технически бележки преди `011`
+## Какво точно следва (Кратък ред за Issue `011`)
 
-> [!WARNING]
-> Фаза B2 (`pentagem-cdp-supervisor` + CDP адаптерите) вече е построена; за `011` остават само следните 2 неща:
-
-1. **Преди `011` (Секция 0.3 — Antigravity формат на `plugin/`):**
-   - При сравнение с работещия плъгин `quadgate` се виждат 2 несъответствия в папка `plugin`:
-     - Правилата в момента са в `plugin/AGENTS.md`, а Antigravity чете правилата от `plugin/rules/AGENTS.md`.
-     - `plugin/hooks.json` в момента ползва `"handler": "pentagem.hooks:..."`, а реалният Antigravity формат изисква `"type": "command"` (Python команда, която чете и връща JSON по stdin/stdout).
-   - **Действие преди `011`:** След като затворим `010`, казваш на агента: *„Оправи Antigravity формата на `plugin/rules/AGENTS.md` и `plugin/hooks.json`“* (100% AFK задача, без нужда от твой HITL).
-2. **Преди `011` (Бюджетът `< 10,000` rule токена):**
-   - Проверката `pentagem-cli cutover --verify --extra-rules-dir "$env:USERPROFILE\.gemini\config\plugins"` в момента връща **`12,343` токена** при лимит `10,000` (самият PentaGem е ~83 токена; останалите `12,269` идват от 21 файла на други плъгини на диска, включително изключени).
-   - Преди `011` трябва или да деинсталираш неизползвани плъгини през **Antigravity Plugins Manager**, или да кажеш на агента да добави филтър в `cutover --verify`, който брои само активните плъгини.
-
----
-
-## Какво точно следва (Кратък ред на стъпките)
-
-1. **Стъпка 1.4б + 1.8 (затваряне на `010`):** Стартираш `pentagem-cli cdp start`, отваряш пробен фонов таб, потвърждаваш 0 слушащи TCP порта на Chrome и 0 кражба на фокус на живо, след което местиш `010` в `issues/done/`.
-2. **Преди `011` (AFK от агента):** Оправяне на `plugin/rules/AGENTS.md`, `plugin/hooks.json` и филтъра за `< 10,000` rule токена.
-3. **`011` (Стъпки 2.1 → 2.4):** Snapshot → `--dry-run` → `--apply` → през **Plugins Manager** включваш `pentagem` и изключваш `trigem` + `colab-mcp`.
-4. **Стъпка 2.6 (затваряне на `011`):** Проверяваш 6-те MCP инструмента и 0 `:9333`, местиш `011` в `issues/done/` — всичко е завършено.
+1. **Стъпки 2.2 → 2.3:** Snapshot на `%USERPROFILE%\.gemini\config\plugins` → `--dry-run` → `--apply` (след твое потвърждение) → в **Plugins Manager** включваш `pentagem` и изключваш `trigem` + `colab-mcp`.
+2. **Стъпка 2.4 → 2.6:** Проверяваш 6-те MCP инструмента и `0` `:9333` процеса в нов чат, местиш `011` в `issues/done/` — всичко е завършено.
 
 ---
 
@@ -258,8 +235,8 @@ Get-ChildItem -LiteralPath 'G:\My Drive\PentaGem (AI⁵)' -Force -ErrorAction Si
 - [x] `oauth_token.dpapi` е запечатан чрез Windows DPAPI; 0 plaintext токени на диска.
 - [x] Clean Chrome профилът в `~/.pentagem/chrome-profile` е логнат чисто без bot/captcha грешки.
 - [x] Фаза B2 (`pentagem-cdp-supervisor` + CDP адаптерите) е добавена от агента и 3× тествана.
-- [ ] `netstat -ano` показва `0` слушащи CDP TCP портове за PentaGem Chrome PID-овете.
-- [ ] Отварянето на фонов таб не краде фокус (`SW_SHOWMINNOACTIVE`, `0` focus steals).
+- [x] `netstat -ano` показва `0` слушащи CDP TCP портове за PentaGem Chrome PID-овете.
+- [x] Отварянето на фонов таб не краде фокус (`SW_SHOWMINNOACTIVE`, `0` focus steals).
 - [x] `Notebook v1`, `Colab v1beta` и `AutoQuotaPacer` (15% reserve floor) минават с `0` останали GPU lease-ове.
 - [x] `G:\My Drive\Penta_OS\` зоните са достъпни за запис; `G:\My Drive\PentaGem (AI⁵)\` е непокътната.
 - [x] Task Scheduler задачата `PentaGem_Nightly_0200_AFK` е регистрирана и Morning Briefing е генериран.
@@ -275,11 +252,8 @@ git commit -m "chore(hitl): complete live Windows 11 OAuth, clean Chrome & smoke
 
 ## Част 2 — Детайлна инструкция за Issue `011` (Atomic 43-Plugin Cutover)
 
-> [!CAUTION]
-> **Стоп-условия преди `011`:**
-> 1. **НЕ започвай `011`**, докато Issue `010` не е затворен в `issues/done/`.
-> 2. **НЕ пускай `cutover --apply`**, докато агентът не премести правилата в `plugin/rules/AGENTS.md` и не пренапише `plugin/hooks.json` в реалния Antigravity `"type": "command"` формат (Секция 0.3).
-> 3. **НИКОГА** не редактирай директно `~/.gemini/config\config.json` (блокира се от QuadGate Stage-2A). Използвай само `pentagem-cli cutover` и официалния **Antigravity Plugins Manager**.
+> [!NOTE]
+> **Всички предпоставки за `011` са изпълнени:** Issue `010` е затворен в `issues/done/` (`3660575`), `plugin/rules/AGENTS.md` и `plugin/hooks.json` са в реалния Antigravity формат, а `CutoverManager` мери само `always_on` правилата (`< 10,000`). **НИКОГА** не редактирай директно `~/.gemini/config/config.json` (блокира се от QuadGate Stage-2A) — използвай само `pentagem-cli cutover` и официалния **Antigravity Plugins Manager**.
 
 **Цел на `011`:** След успешен `010`, да превключиш безопасно и атомарно Antigravity към **PentaGem** (точно 6 Deep MCP инструмента, 0 GUI панели, `< 10,000` токена винаги-активни правила), да спреш legacy `trigem` и `colab-mcp`, да провериш 43-те плъгина и да гарантираш мигновен `--rollback`.
 

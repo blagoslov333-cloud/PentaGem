@@ -6,6 +6,8 @@ import hashlib
 import hmac
 import io
 import json
+import subprocess
+import sys
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -193,12 +195,14 @@ def test_hooks_json_declares_all_3_hooks_and_entrypoints_work(tmp_path: Path) ->
 
     repo_root = Path(__file__).resolve().parents[1]
     hooks_cfg = json.loads((repo_root / "plugin" / "hooks.json").read_text(encoding="utf-8"))
-    events = {entry["event"]: entry["handler"] for entry in hooks_cfg["hooks"]}
-    assert events == {
-        "SessionStart": "pentagem.hooks:session_start",
-        "PreInvocation": "pentagem.hooks:pre_invocation",
-        "PreToolUse": "pentagem.hooks:pre_tool_use",
-    }
+    section = hooks_cfg["pentagem"]
+    assert section["enabled"] is True
+    assert section["SessionStart"][0]["type"] == "command"
+    assert "--event session_start" in section["SessionStart"][0]["command"]
+    assert section["PreInvocation"][0]["type"] == "command"
+    assert "--event pre_invocation" in section["PreInvocation"][0]["command"]
+    assert section["PreToolUse"][0]["hooks"][0]["type"] == "command"
+    assert "--event pre_tool_use" in section["PreToolUse"][0]["hooks"][0]["command"]
 
     dpapi = DpapiSecretStore(backend=_FakeDpapiBackend())
     key_path = tmp_path / "attestation_hmac.dpapi"
@@ -224,6 +228,68 @@ def test_hooks_json_declares_all_3_hooks_and_entrypoints_work(tmp_path: Path) ->
     )
     assert out["decision"] == "allow"
     assert "_trusted_ctx" in out["overwrite"]["Arguments"]
+
+    ctrl_out = hooks.pre_tool_use(
+        {
+            "toolName": "pentagem_control",
+            "conversationId": "conv-1",
+            "toolCallId": "tc-2",
+            "cwd": str(tmp_path),
+            "Arguments": {"action": "quota_status"},
+        },
+        dispatcher=dispatcher,
+    )
+    assert ctrl_out["decision"] == "allow"
+    assert "_trusted_ctx" in ctrl_out["overwrite"]["Arguments"]
+
+    other_mcp = hooks.pre_tool_use(
+        {
+            "toolName": "call_mcp_tool",
+            "conversationId": "conv-1",
+            "toolCallId": "tc-3",
+            "cwd": str(tmp_path),
+            "Arguments": {
+                "ServerName": "quadgate_quadgate-kernel",
+                "ToolName": "pvq_check_invariants",
+                "Arguments": {"check_spec_audit": True},
+            },
+        },
+        dispatcher=dispatcher,
+    )
+    assert other_mcp == {"decision": "allow"}
+
+    cli_in = io.StringIO(
+        json.dumps(
+            {
+                "toolName": "bridge_asset_lookup",
+                "conversationId": "conv-1",
+                "toolCallId": "tc-4",
+                "cwd": str(tmp_path),
+                "Arguments": {"request_hash": "h1"},
+            }
+        )
+    )
+    cli_out = io.StringIO()
+    assert (
+        hooks.main(
+            ["--event", "pre_tool_use"],
+            stdin=cli_in,
+            stdout=cli_out,
+            dispatcher=dispatcher,
+        )
+        == 0
+    )
+    parsed_cli = json.loads(cli_out.getvalue())
+    assert "_trusted_ctx" in parsed_cli["overwrite"]["Arguments"]
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "pentagem.hooks", "--event", "pre_invocation"],
+        input='{"continuationCount": 13}',
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert json.loads(proc.stdout)["terminationBehavior"] == "terminate"
 
 
 def test_nightly_runner_supports_pure_yaml_queue(tmp_path: Path) -> None:

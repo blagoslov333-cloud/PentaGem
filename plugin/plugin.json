@@ -1,9 +1,11 @@
 {
   "name": "pentagem",
+  "displayName": "PentaGem (AI5)",
   "version": "0.1.0",
-  "description": "PentaGem (AI5) Zero-GUI Five-Platform Orchestration Plugin",
-  "mcp": "mcp_config.json",
-  "hooks": "hooks.json",
-  "rules": "AGENTS.md",
-  "skills": ["skills/pentagem"]
+  "description": "Zero-GUI five-platform orchestration plugin uniting Antigravity, Google Drive, Google Colab, Gemini Notebook, and Gemini App.",
+  "suggestedPrompts": [
+    "Sync workspace docs to NotebookLM and query grounded citations",
+    "Generate a NotebookLM Studio audio overview or briefing",
+    "Check PentaGem quota envelope and Colab GPU budget"
+  ]
 }
