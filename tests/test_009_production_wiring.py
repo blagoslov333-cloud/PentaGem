@@ -519,3 +519,105 @@ def test_cli_real_wiring_for_auth_daemon_quota_airgap_nightly_cutover(tmp_path: 
     d8 = json.loads(out8.getvalue())
     assert d8["ready"] is True
     assert d8["token_audit"]["within_budget"] is True
+
+
+def test_oauth_desktop_client_secret_and_credentials_file_wiring(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from datetime import timedelta
+
+    from pentagem import cli
+    from pentagem.oauth import GooglePkceAuthManager
+
+    monkeypatch.delenv("PENTAGEM_OAUTH_CLIENT_ID", raising=False)
+
+    class _SpyClock:
+        def __init__(self) -> None:
+            self.now = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+
+        def now_utc(self) -> datetime:
+            return self.now
+
+    class _SpyOAuthHttp:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, str]] = []
+
+        def post_form(
+            self,
+            url: str,
+            data: Mapping[str, str],
+            headers: Mapping[str, str] | None = None,
+        ) -> tuple[int, Mapping[str, object]]:
+            _ = (url, headers)
+            self.calls.append(dict(data))
+            return 200, {
+                "access_token": f"ya29.tok-{len(self.calls)}",
+                "refresh_token": "1//ref-desk",
+                "expires_in": 3600,
+                "scope": " ".join(REQUIRED_GOOGLE_SCOPES),
+            }
+
+    clock = _SpyClock()
+    dpapi = DpapiSecretStore(backend=_FakeDpapiBackend())
+    spy_http = _SpyOAuthHttp()
+    fake_json = tmp_path / "fake_client.json"
+    fake_json.write_text(
+        json.dumps(
+            {
+                "installed": {
+                    "client_id": "cid-desk",
+                    "client_secret": "sec-desk-123",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    token_path = tmp_path / "oauth_token.dpapi"
+    out = io.StringIO()
+    stdin = io.StringIO("http://127.0.0.1:8765/callback?code=code-xyz&scope=all\n")
+
+    rc = cli.main(
+        [
+            "auth",
+            "google",
+            "--credentials-file",
+            str(fake_json),
+            "--quota-project",
+            "trigem-distillery-2026",
+            "--interactive",
+            "--manual",
+            "--token-path",
+            str(token_path),
+        ],
+        stdout=out,
+        stdin=stdin,
+        secret_store=dpapi,
+        oauth_http=spy_http,
+        clock=clock,
+    )
+    assert rc == 0
+    stdout_text = out.getvalue()
+    assert "sec-desk-123" not in stdout_text
+    json_line = stdout_text.splitlines()[-1].split("Paste ?code= value: ", 1)[-1]
+    res = json.loads(json_line)
+    assert res["status"] == "sealed"
+    assert res["quota_project"] == "trigem-distillery-2026"
+    assert b"sec-desk-123" not in token_path.read_bytes()
+    assert spy_http.calls[0]["client_id"] == "cid-desk"
+    assert spy_http.calls[0]["client_secret"] == "sec-desk-123"
+    assert spy_http.calls[0]["code"] == "code-xyz"
+
+    # Advance past expiry and refresh using ONLY DPAPI-sealed record (no client_secret passed)
+    clock.now = clock.now + timedelta(hours=2)
+    mgr2 = GooglePkceAuthManager(
+        client_id="cid-desk",
+        http=spy_http,
+        secret_store=dpapi,
+        token_path=token_path,
+        clock=clock,
+    )
+    hdrs = mgr2.get_access_token(REQUIRED_GOOGLE_SCOPES)
+    assert hdrs.authorization == "Bearer ya29.tok-2"
+    assert spy_http.calls[1]["grant_type"] == "refresh_token"
+    assert spy_http.calls[1]["client_secret"] == "sec-desk-123"

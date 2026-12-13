@@ -50,6 +50,7 @@ class OAuthTokenRecord:
     expires_at_utc: datetime
     scopes: tuple[str, ...]
     quota_project: str
+    client_secret: str | None = None
 
 
 @dataclass(frozen=True)
@@ -82,12 +83,14 @@ class GooglePkceAuthManager:
         secret_store: DpapiSecretStore,
         token_path: Path,
         clock: ClockPort | None = None,
+        client_secret: str | None = None,
     ) -> None:
         self._client_id = client_id
         self._http = http
         self._secret_store = secret_store
         self._token_path = token_path
         self._clock: ClockPort = clock or _SystemClock()
+        self._client_secret: str | None = (client_secret or "").strip() or None
 
     def build_authorize_url(self, scopes: Sequence[str], redirect_uri: str) -> PkceChallenge:
         """Build a Google OAuth2 PKCE S256 authorization URL."""
@@ -126,19 +129,23 @@ class GooglePkceAuthManager:
                 "run `pentagem-cli auth login --quota-project <project-id>`."
             )
 
-        status, body = self._http.post_form(
-            GOOGLE_TOKEN_URL,
-            {
-                "client_id": self._client_id,
-                "code": code,
-                "code_verifier": code_verifier,
-                "redirect_uri": redirect_uri,
-                "grant_type": "authorization_code",
-            },
-        )
+        form: dict[str, str] = {
+            "client_id": self._client_id,
+            "code": code,
+            "code_verifier": code_verifier,
+            "redirect_uri": redirect_uri,
+            "grant_type": "authorization_code",
+        }
+        if self._client_secret:
+            form["client_secret"] = self._client_secret
+
+        status, body = self._http.post_form(GOOGLE_TOKEN_URL, form)
         if status != 200 or "access_token" not in body or "refresh_token" not in body:
+            err_code = body.get("error")
+            err_desc = body.get("error_description")
+            detail = f" ({err_code}: {err_desc})" if err_code or err_desc else ""
             raise AuthRequiredError(
-                "AUTH_REQUIRED: OAuth code exchange failed; "
+                f"AUTH_REQUIRED: OAuth code exchange failed{detail}; "
                 "run `pentagem-cli auth login`."
             )
 
@@ -151,6 +158,7 @@ class GooglePkceAuthManager:
             expires_at_utc=self._clock.now_utc() + timedelta(seconds=expires_in),
             scopes=scopes,
             quota_project=quota_project.strip(),
+            client_secret=self._client_secret,
         )
         self._save_record(record)
         return record
@@ -180,17 +188,22 @@ class GooglePkceAuthManager:
         )
 
     def _refresh_record(self, record: OAuthTokenRecord) -> OAuthTokenRecord:
-        status, body = self._http.post_form(
-            GOOGLE_TOKEN_URL,
-            {
-                "client_id": self._client_id,
-                "refresh_token": record.refresh_token,
-                "grant_type": "refresh_token",
-            },
-        )
+        secret = self._client_secret or record.client_secret
+        form: dict[str, str] = {
+            "client_id": self._client_id,
+            "refresh_token": record.refresh_token,
+            "grant_type": "refresh_token",
+        }
+        if secret:
+            form["client_secret"] = secret
+
+        status, body = self._http.post_form(GOOGLE_TOKEN_URL, form)
         if status != 200 or "access_token" not in body:
+            err_code = body.get("error")
+            err_desc = body.get("error_description")
+            detail = f" ({err_code}: {err_desc})" if err_code or err_desc else ""
             raise AuthRequiredError(
-                "AUTH_REQUIRED: OAuth refresh failed; run `pentagem-cli auth login`."
+                f"AUTH_REQUIRED: OAuth refresh failed{detail}; run `pentagem-cli auth login`."
             )
 
         expires_in = int(body.get("expires_in", 3600))  # type: ignore[arg-type]
@@ -202,20 +215,22 @@ class GooglePkceAuthManager:
             expires_at_utc=self._clock.now_utc() + timedelta(seconds=expires_in),
             scopes=scopes,
             quota_project=record.quota_project,
+            client_secret=secret,
         )
         self._save_record(updated)
         return updated
 
     def _save_record(self, record: OAuthTokenRecord) -> None:
-        payload = json.dumps(
-            {
-                "access_token": record.access_token,
-                "refresh_token": record.refresh_token,
-                "expires_at_utc": record.expires_at_utc.isoformat(),
-                "scopes": list(record.scopes),
-                "quota_project": record.quota_project,
-            }
-        ).encode()
+        payload_obj: dict[str, object] = {
+            "access_token": record.access_token,
+            "refresh_token": record.refresh_token,
+            "expires_at_utc": record.expires_at_utc.isoformat(),
+            "scopes": list(record.scopes),
+            "quota_project": record.quota_project,
+        }
+        if record.client_secret:
+            payload_obj["client_secret"] = record.client_secret
+        payload = json.dumps(payload_obj).encode()
         self._secret_store.seal_to_file(self._token_path, payload, purpose=OAUTH_DPAPI_PURPOSE)
 
     def _load_record(self) -> OAuthTokenRecord:
@@ -229,12 +244,14 @@ class GooglePkceAuthManager:
                 self._token_path, purpose=OAUTH_DPAPI_PURPOSE
             )
             data = json.loads(raw.decode())
+            raw_secret = data.get("client_secret")
             return OAuthTokenRecord(
                 access_token=str(data["access_token"]),
                 refresh_token=str(data["refresh_token"]),
                 expires_at_utc=datetime.fromisoformat(str(data["expires_at_utc"])),
                 scopes=tuple(str(s) for s in data["scopes"]),
                 quota_project=str(data["quota_project"]),
+                client_secret=str(raw_secret) if raw_secret else None,
             )
         except (SecretTamperError, KeyError, ValueError, json.JSONDecodeError) as exc:
             raise AuthRequiredError(

@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import argparse
+import http.server
 import json
 import os
 import signal
 import sys
 import threading
+import time
+import webbrowser
 from collections.abc import Mapping
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TextIO
+from urllib.parse import parse_qs, urlparse
 
 from pentagem.airgap import AirgapAllowlist, AirgapPolicyLoader
 from pentagem.chrome_auth import ChromeCleanAuthBootstrap
@@ -94,6 +98,8 @@ def _build_parser() -> argparse.ArgumentParser:
     auth_p = sub.add_parser("auth")
     auth_p.add_argument("provider", choices=["google", "chrome"])
     auth_p.add_argument("--client-id", default=os.environ.get("PENTAGEM_OAUTH_CLIENT_ID", ""))
+    auth_p.add_argument("--client-secret", default=None)
+    auth_p.add_argument("--credentials-file", type=Path, default=None)
     auth_p.add_argument(
         "--quota-project", default=os.environ.get("PENTAGEM_QUOTA_PROJECT", "")
     )
@@ -104,6 +110,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--token-path", type=Path, default=Path.home() / ".pentagem" / "oauth_token.dpapi"
     )
     auth_p.add_argument("--interactive", action="store_true")
+    auth_p.add_argument("--manual", action="store_true")
     auth_p.add_argument(
         "--profile-dir", type=Path, default=Path.home() / ".pentagem" / "chrome-profile"
     )
@@ -190,6 +197,91 @@ def _handle_wait(job_id: str, wal_path: Path, timeout_s: float, out: TextIO) -> 
     return 3
 
 
+def _load_oauth_client_from_json(path: Path) -> tuple[str, str | None]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    sec = data.get("installed") or data.get("web") or data
+    if not isinstance(sec, dict):
+        return "", None
+    cid = str(sec.get("client_id", "")).strip()
+    secret = str(sec.get("client_secret", "")).strip() or None
+    return cid, secret
+
+
+def _extract_oauth_code(raw: str) -> str:
+    text = raw.strip()
+    if "code=" in text:
+        qs = parse_qs(urlparse(text).query)
+        codes = qs.get("code")
+        if codes and codes[0].strip():
+            return codes[0].strip()
+    return text
+
+
+def _receive_oauth_callback_code(
+    redirect_uri: str,
+    authorize_url: str,
+    out: TextIO,
+    timeout_s: float = 300.0,
+) -> str:
+    parsed = urlparse(redirect_uri)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 8765
+    expected_path = parsed.path or "/callback"
+    captured: dict[str, str] = {}
+
+    class _CallbackServer(http.server.HTTPServer):
+        allow_reuse_address = True
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            req_url = urlparse(self.path)
+            if req_url.path != expected_path:
+                self.send_response(404)
+                self.end_headers()
+                return
+            qs = parse_qs(req_url.query)
+            if "code" in qs and qs["code"]:
+                captured["code"] = qs["code"][0].strip()
+                body = (
+                    b"<html><body><h2>PentaGem OAuth OK</h2>"
+                    b"<p>You can close this tab and return to PowerShell.</p>"
+                    b"</body></html>"
+                )
+                self.send_response(200)
+            else:
+                captured["error"] = (qs.get("error") or ["missing_code"])[0]
+                body = b"<html><body><h2>PentaGem OAuth Failed</h2></body></html>"
+                self.send_response(400)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            _ = (format, args)
+
+    server = _CallbackServer((host, port), _Handler)
+    server.timeout = 1.0
+    out.write(
+        f"Opening browser (or open manually):\n{authorize_url}\n"
+        f"Waiting for callback on {redirect_uri}...\n"
+    )
+    out.flush()
+    try:
+        try:
+            webbrowser.open(authorize_url)
+        except Exception:
+            pass
+        deadline = time.monotonic() + timeout_s
+        while "code" not in captured and "error" not in captured:
+            if time.monotonic() >= deadline:
+                break
+            server.handle_request()
+    finally:
+        server.server_close()
+    return captured.get("code", "")
+
+
 def _handle_auth(
     args: argparse.Namespace,
     *,
@@ -216,16 +308,31 @@ def _handle_auth(
         )
         return 0
 
-    if not args.client_id.strip():
-        _emit(out, {"command": "auth", "provider": "google", "error": "--client-id is required"})
+    client_id = args.client_id.strip()
+    client_secret = (args.client_secret or "").strip() or None
+    if args.credentials_file is not None:
+        file_cid, file_secret = _load_oauth_client_from_json(args.credentials_file)
+        client_id = client_id or file_cid
+        client_secret = client_secret or file_secret
+
+    if not client_id:
+        _emit(
+            out,
+            {
+                "command": "auth",
+                "provider": "google",
+                "error": "--client-id or --credentials-file is required",
+            },
+        )
         return 2
 
     mgr = GooglePkceAuthManager(
-        client_id=args.client_id.strip(),
+        client_id=client_id,
         http=http,
         secret_store=dpapi,
         token_path=args.token_path,
         clock=clock,
+        client_secret=client_secret,
     )
     if args.code:
         if not args.code_verifier or not args.quota_project.strip():
@@ -239,7 +346,7 @@ def _handle_auth(
             )
             return 2
         rec = mgr.exchange_code(
-            code=args.code.strip(),
+            code=_extract_oauth_code(args.code),
             code_verifier=args.code_verifier.strip(),
             redirect_uri=args.redirect_uri,
             quota_project=args.quota_project.strip(),
@@ -259,10 +366,23 @@ def _handle_auth(
 
     challenge = mgr.build_authorize_url(REQUIRED_GOOGLE_SCOPES, args.redirect_uri)
     if args.interactive:
-        out.write(f"Open in browser:\n{challenge.authorize_url}\nPaste ?code= value: ")
-        out.flush()
-        code = stdin.readline().strip()
-        if not code or not args.quota_project.strip():
+        if not args.quota_project.strip():
+            _emit(
+                out,
+                {
+                    "command": "auth",
+                    "provider": "google",
+                    "error": "Interactive code and --quota-project are required",
+                },
+            )
+            return 2
+        if stdin is sys.stdin and not args.manual:
+            code = _receive_oauth_callback_code(args.redirect_uri, challenge.authorize_url, out)
+        else:
+            out.write(f"Open in browser:\n{challenge.authorize_url}\nPaste ?code= value: ")
+            out.flush()
+            code = _extract_oauth_code(stdin.readline())
+        if not code:
             _emit(
                 out,
                 {
