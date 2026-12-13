@@ -58,10 +58,12 @@ def test_pre_invocation_continuation_ceiling_12_vs_13() -> None:
     dispatcher = HookDispatcher(hmac_key=_make_hmac_key(), clock=clock)
 
     ok_resp = dispatcher.handle_pre_invocation({"continuationCount": 12})
-    assert ok_resp.get("terminationBehavior") != "terminate"
+    assert ok_resp == {"terminationBehavior": ""}
 
     stop_resp = dispatcher.handle_pre_invocation({"continuationCount": 13})
     assert stop_resp["terminationBehavior"] == "terminate"
+    assert "reason" not in stop_resp
+    assert "12" in stop_resp["injectSteps"][0]["errorMessage"]["userMessage"]
 
 
 @pytest.mark.parametrize(

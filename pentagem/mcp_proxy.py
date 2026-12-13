@@ -1,4 +1,4 @@
-"""~50-line stateless stdio MCP proxy forwarding to \\\\.\\pipe\\pentagem_mcp."""
+"""~60-line stateless stdio MCP proxy forwarding to \\\\.\\pipe\\pentagem_mcp."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import sys
 from collections.abc import Callable
 from typing import Any, TextIO
 
-from pentagem.mcp_pipe import PIPE_NAME, open_windows_named_pipe
+from pentagem.mcp_pipe import PIPE_NAME, connect_or_start_mcp_pipe
 
 
 def _is_notification(line: str) -> bool:
@@ -16,6 +16,14 @@ def _is_notification(line: str) -> bool:
     except json.JSONDecodeError:
         return False
     return isinstance(obj, dict) and isinstance(obj.get("method"), str) and "id" not in obj
+
+
+def _reconfigure_utf8(stream: Any) -> None:
+    if hasattr(stream, "reconfigure"):
+        try:
+            stream.reconfigure(encoding="utf-8", newline="\n")
+        except (AttributeError, OSError):
+            pass
 
 
 def main(
@@ -29,7 +37,11 @@ def main(
     _ = argv
     in_stream = stdin or sys.stdin
     out_stream = stdout or sys.stdout
-    opener = pipe_opener or open_windows_named_pipe
+    if stdin is None:
+        _reconfigure_utf8(in_stream)
+    if stdout is None:
+        _reconfigure_utf8(out_stream)
+    opener = pipe_opener or connect_or_start_mcp_pipe
     pipe = opener(PIPE_NAME)
     try:
         for line in in_stream:

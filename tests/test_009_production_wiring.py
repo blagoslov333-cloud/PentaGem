@@ -213,9 +213,13 @@ def test_hooks_json_declares_all_3_hooks_and_entrypoints_work(tmp_path: Path) ->
 
     dispatcher = hooks.HookDispatcher(hmac_key=k1, clock=_FakeClock())
     sess = hooks.session_start({"conversationId": "conv-1"}, dispatcher=dispatcher)
-    assert sess["status"] == "initialized"
+    assert sess == {}
+    pre_ok = hooks.pre_invocation({"invocationNum": 0}, dispatcher=dispatcher)
+    assert pre_ok == {"terminationBehavior": ""}
     pre_inv = hooks.pre_invocation({"continuationCount": 13}, dispatcher=dispatcher)
     assert pre_inv["terminationBehavior"] == "terminate"
+    assert "reason" not in pre_inv
+    assert "12" in pre_inv["injectSteps"][0]["errorMessage"]["userMessage"]
     out = hooks.pre_tool_use(
         {
             "toolName": "bridge_asset_lookup",
@@ -290,6 +294,24 @@ def test_hooks_json_declares_all_3_hooks_and_entrypoints_work(tmp_path: Path) ->
         check=True,
     )
     assert json.loads(proc.stdout)["terminationBehavior"] == "terminate"
+
+    proc_ok = subprocess.run(
+        [sys.executable, "-m", "pentagem.hooks", "--event", "pre_invocation"],
+        input='{"invocationNum": 0}',
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert json.loads(proc_ok.stdout) == {"terminationBehavior": ""}
+
+    proc_sess = subprocess.run(
+        [sys.executable, "-m", "pentagem.hooks", "--event", "session_start"],
+        input='{"conversationId": "conv-1"}',
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    assert json.loads(proc_sess.stdout) == {}
 
 
 def test_nightly_runner_supports_pure_yaml_queue(tmp_path: Path) -> None:
@@ -687,3 +709,134 @@ def test_oauth_desktop_client_secret_and_credentials_file_wiring(
     assert hdrs.authorization == "Bearer ya29.tok-2"
     assert spy_http.calls[1]["grant_type"] == "refresh_token"
     assert spy_http.calls[1]["client_secret"] == "sec-desk-123"
+
+
+def test_pre_tool_use_antigravity_toolcall_wire_format_and_lazy_dpapi(tmp_path: Path) -> None:
+    from pentagem import hooks
+
+    verifier, hmac_key, clock = _make_verifier(tmp_path, sensitivity="PUBLIC")
+
+    def _boom_loader() -> bytes:
+        raise AssertionError("key_loader must not run unless signing a PentaGem call")
+
+    lazy_noop = hooks.HookDispatcher(clock=clock, key_loader=_boom_loader)
+    assert hooks.session_start({"conversationId": "c1"}, dispatcher=lazy_noop) == {}
+    assert hooks.pre_invocation({"invocationNum": 0}, dispatcher=lazy_noop) == {
+        "terminationBehavior": ""
+    }
+    assert (
+        hooks.pre_tool_use(
+            {
+                "conversationId": "c1",
+                "cwd": str(tmp_path),
+                "toolCall": {"id": "tc-rf", "name": "read_file", "args": {"Path": "a.txt"}},
+            },
+            dispatcher=lazy_noop,
+        )
+        == {"decision": "allow"}
+    )
+    assert (
+        hooks.pre_tool_use(
+            {
+                "conversationId": "c1",
+                "cwd": str(tmp_path),
+                "toolCall": {
+                    "id": "tc-qg",
+                    "name": "call_mcp_tool",
+                    "args": {"ServerName": "quadgate_quadgate-kernel", "ToolName": "pvq_solve"},
+                },
+            },
+            dispatcher=lazy_noop,
+        )
+        == {"decision": "allow"}
+    )
+
+    signed = hooks.HookDispatcher(clock=clock, key_loader=lambda: hmac_key)
+    nested_call = hooks.pre_tool_use(
+        {
+            "conversationId": "c1",
+            "workspacePaths": [str(tmp_path)],
+            "toolCall": {
+                "id": "tc-pg-1",
+                "name": "call_mcp_tool",
+                "args": {
+                    "ServerName": "pentagem_pentagem",
+                    "ToolName": "bridge_asset_lookup",
+                    "Arguments": {"request_hash": "hash-1"},
+                },
+            },
+        },
+        dispatcher=signed,
+    )
+    assert nested_call["decision"] == "allow"
+    over_args = nested_call["overwrite"]["Arguments"]
+    assert "ServerName" not in over_args
+    assert over_args["request_hash"] == "hash-1"
+    verified = verifier.verify_and_authorize("bridge_asset_lookup", over_args)
+    assert verified.args["request_hash"] == "hash-1"
+
+    eager_call = hooks.pre_tool_use(
+        {
+            "conversationId": "c1",
+            "cwd": str(tmp_path),
+            "toolCall": {
+                "id": "tc-pg-2",
+                "name": "mcp_pentagem_pentagem_bridge_asset_lookup",
+                "args": {"request_hash": "hash-2"},
+            },
+        },
+        dispatcher=signed,
+    )
+    assert eager_call["decision"] == "allow"
+    assert set(eager_call["overwrite"].keys()) == {"_trusted_ctx"}
+
+    cas_deny = hooks.pre_tool_use(
+        {
+            "conversationId": "c1",
+            "cwd": str(tmp_path),
+            "toolCall": {
+                "id": "tc-bad",
+                "name": "run_command",
+                "args": {"CommandLine": r"dir g:\_pentagem_cas_bus"},
+            },
+        },
+        dispatcher=signed,
+    )
+    assert cas_deny["decision"] == "deny"
+
+
+def test_connect_or_start_mcp_pipe_auto_spawns_on_winerror_2() -> None:
+    from pentagem.mcp_pipe import PIPE_NAME, connect_or_start_mcp_pipe
+
+    spawned: list[str] = []
+    attempts = 0
+    sentinel_pipe = object()
+
+    def _flaky_opener(pipe_name: str, **_kwargs: object) -> object:
+        nonlocal attempts
+        assert pipe_name == PIPE_NAME
+        attempts += 1
+        if attempts == 1:
+            raise OSError(f"Failed to connect to {pipe_name} (winerror=2)")
+        return sentinel_pipe
+
+    got = connect_or_start_mcp_pipe(
+        PIPE_NAME,
+        opener=_flaky_opener,
+        daemon_spawner=lambda name: spawned.append(name) or 9999,
+    )
+    assert got is sentinel_pipe
+    assert spawned == [PIPE_NAME]
+    assert attempts == 2
+
+    def _denied_opener(pipe_name: str, **_kwargs: object) -> object:
+        raise OSError(f"Access denied on {pipe_name} (winerror=5)")
+
+    spawned.clear()
+    with pytest.raises(OSError, match="winerror=5"):
+        connect_or_start_mcp_pipe(
+            PIPE_NAME,
+            opener=_denied_opener,
+            daemon_spawner=lambda name: spawned.append(name) or 9999,
+        )
+    assert spawned == []

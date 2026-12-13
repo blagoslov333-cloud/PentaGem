@@ -8,6 +8,7 @@ import json
 import re
 import secrets
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
@@ -40,67 +41,107 @@ def _contains_cas_bus_path(value: Any) -> bool:
 class HookDispatcher:
     """Dispatches Antigravity SessionStart, PreInvocation, and PreToolUse hooks."""
 
-    def __init__(self, hmac_key: bytes, clock: ClockPort | None = None) -> None:
-        if len(hmac_key) < 32:
+    def __init__(
+        self,
+        hmac_key: bytes | None = None,
+        clock: ClockPort | None = None,
+        *,
+        key_loader: Callable[[], bytes] | None = None,
+    ) -> None:
+        if hmac_key is not None and len(hmac_key) < 32:
             raise ValueError("hmac_key must be at least 32 bytes")
-        self._hmac_key = hmac_key
+        if hmac_key is None and key_loader is None:
+            raise ValueError("hmac_key must be at least 32 bytes")
+        self._hmac_key: bytes | None = hmac_key
+        self._key_loader = key_loader
         self._clock: ClockPort = clock or _SystemClock()
 
+    def _get_hmac_key(self) -> bytes:
+        if self._hmac_key is None:
+            assert self._key_loader is not None
+            key = self._key_loader()
+            if len(key) < 32:
+                raise ValueError("hmac_key must be at least 32 bytes")
+            self._hmac_key = key
+        return self._hmac_key
+
     def handle_session_start(self, event: dict[str, Any]) -> dict[str, Any]:
-        """Initialize session correlation metadata without mutating host secret stores."""
-        conversation_id = str(event.get("conversationId", ""))
-        return {
-            "status": "initialized",
-            "conversationId": conversation_id,
-        }
+        """Return an empty SessionStartHookResult compliant with Antigravity protojson."""
+        _ = event
+        return {}
 
     def handle_pre_invocation(self, event: dict[str, Any]) -> dict[str, Any]:
         """Enforce hard autonomous continuation ceiling (<= 12)."""
-        count = int(event.get("continuationCount", 0))
+        count = int(event.get("continuationCount", 0) or 0)
         if count > _MAX_CONTINUATIONS:
+            msg = f"autonomous continuation ceiling ({_MAX_CONTINUATIONS}) exceeded"
             return {
                 "terminationBehavior": "terminate",
-                "reason": f"autonomous continuation ceiling ({_MAX_CONTINUATIONS}) exceeded",
+                "injectSteps": [{"errorMessage": {"userMessage": msg}}],
             }
-        return {"terminationBehavior": "continue"}
+        return {"terminationBehavior": ""}
 
     def handle_pre_tool_use(self, event: dict[str, Any]) -> dict[str, Any]:
         """Block G:\\_pentagem_cas_bus access and inject _trusted_ctx into PentaGem MCP calls."""
-        args = event.get("Arguments") or {}
+        raw_tool_call = event.get("toolCall")
+        is_nested_wire = isinstance(raw_tool_call, dict)
+        if is_nested_wire:
+            tool_name = str(raw_tool_call.get("name", ""))
+            tool_call_id = str(raw_tool_call.get("id", ""))
+            raw_args = raw_tool_call.get("args")
+        else:
+            tool_name = str(event.get("toolName", ""))
+            tool_call_id = str(event.get("toolCallId", ""))
+            raw_args = event.get("Arguments")
+        args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
+
         if _contains_cas_bus_path(args):
             return {
                 "decision": "deny",
                 "reason": "Direct access to G:\\_pentagem_cas_bus is forbidden",
             }
 
-        tool_name = str(event.get("toolName", ""))
         is_call_mcp = tool_name == "call_mcp_tool"
-        is_eager_pentagem = tool_name.startswith(("mcp_pentagem_", "bridge_", "pentagem_control"))
+        is_eager_pentagem = tool_name.startswith(
+            ("mcp_pentagem_", "bridge_", "pentagem_control")
+        )
 
-        if is_call_mcp and isinstance(args, dict):
+        if is_call_mcp:
             server_name = str(args.get("ServerName", "")).strip().lower()
-            if server_name and not (
+            if not (
                 server_name == "pentagem" or server_name.startswith(("pentagem_", "pentagem-"))
             ):
                 return {"decision": "allow"}
-
-        if not (is_call_mcp or is_eager_pentagem):
+        elif not is_eager_pentagem:
             return {"decision": "allow"}
 
         conversation_id = str(event.get("conversationId", ""))
-        tool_call_id = str(event.get("toolCallId", ""))
-        cwd = str(Path(str(event.get("cwd", "."))).resolve())
+        cwd = _resolve_cwd(event)
         timestamp_ms = int(self._clock.now_utc().timestamp() * 1000)
 
         ctx = sign_trusted_context(
-            hmac_key=self._hmac_key,
+            hmac_key=self._get_hmac_key(),
             conversation_id=conversation_id,
             tool_call_id=tool_call_id,
             cwd=cwd,
             timestamp_ms=timestamp_ms,
         )
 
-        reconstructed = copy.deepcopy(args) if isinstance(args, dict) else {}
+        if is_nested_wire:
+            if is_call_mcp:
+                inner = args.get("Arguments")
+                inner_dict = copy.deepcopy(inner) if isinstance(inner, dict) else {}
+                inner_dict["_trusted_ctx"] = ctx.__dict__
+                return {
+                    "decision": "allow",
+                    "overwrite": {"Arguments": inner_dict},
+                }
+            return {
+                "decision": "allow",
+                "overwrite": {"_trusted_ctx": ctx.__dict__},
+            }
+
+        reconstructed = copy.deepcopy(args)
         if is_call_mcp:
             inner = reconstructed.get("Arguments")
             inner_dict = copy.deepcopy(inner) if isinstance(inner, dict) else {}
@@ -113,6 +154,18 @@ class HookDispatcher:
             "decision": "allow",
             "overwrite": {"Arguments": reconstructed},
         }
+
+
+def _resolve_cwd(event: dict[str, Any]) -> str:
+    raw = str(event.get("cwd") or "").strip()
+    if not raw:
+        ws_paths = event.get("workspacePaths")
+        if isinstance(ws_paths, list):
+            for entry in ws_paths:
+                if isinstance(entry, str) and entry.strip():
+                    raw = entry.strip()
+                    break
+    return str(Path(raw or ".").resolve())
 
 
 def load_or_create_host_hmac_key(
@@ -132,7 +185,7 @@ def load_or_create_host_hmac_key(
 
 
 def _default_dispatcher() -> HookDispatcher:
-    return HookDispatcher(hmac_key=load_or_create_host_hmac_key())
+    return HookDispatcher(key_loader=load_or_create_host_hmac_key)
 
 
 def session_start(
@@ -200,6 +253,11 @@ def main(
         response = {}
 
     out = stdout or sys.stdout
+    if stdout is None and hasattr(out, "reconfigure"):
+        try:
+            out.reconfigure(encoding="utf-8", newline="\n")  # type: ignore[union-attr]
+        except (AttributeError, OSError):
+            pass
     out.write(json.dumps(response) + "\n")
     out.flush()
     return 0

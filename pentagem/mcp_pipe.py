@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 import threading
 import time
@@ -1028,6 +1029,7 @@ def serve_mcp_pipe(
     sa, sd = _build_win32_security_attributes(build_current_user_sddl(sid), kernel32, advapi32)
 
     pipe_access_duplex = 0x00000003
+    file_flag_first_pipe_instance = 0x00080000
     pipe_type_byte = 0x00000000
     pipe_wait = 0x00000000
     invalid_handle = wintypes.HANDLE(-1).value
@@ -1040,9 +1042,14 @@ def serve_mcp_pipe(
     try:
         while max_sessions is None or sessions < max_sessions:
             sem.acquire()
+            open_mode = (
+                pipe_access_duplex | file_flag_first_pipe_instance
+                if sessions == 0
+                else pipe_access_duplex
+            )
             handle = kernel32.CreateNamedPipeW(
                 pipe_name,
-                pipe_access_duplex,
+                open_mode,
                 pipe_type_byte | pipe_wait,
                 max_instances,
                 65536,
@@ -1160,6 +1167,91 @@ def open_windows_named_pipe(
         backoff_ms = min(max_backoff_ms, backoff_ms * 2)
 
     raise OSError(f"Exhausted retries connecting to {pipe_name}")
+
+
+def _wait_for_pipe_ready(pipe_name: str, timeout_ms: int = 2000) -> bool:
+    if sys.platform != "win32":
+        return True
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+    kernel32.WaitNamedPipeW.restype = wintypes.BOOL
+    kernel32.GetLastError.argtypes = []
+    kernel32.GetLastError.restype = wintypes.DWORD
+
+    deadline = time.monotonic() + (timeout_ms / 1000.0)
+    while time.monotonic() < deadline:
+        if kernel32.WaitNamedPipeW(pipe_name, 50):
+            return True
+        if kernel32.GetLastError() != _ERROR_FILE_NOT_FOUND:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def spawn_detached_mcp_daemon(pipe_name: str = PIPE_NAME) -> int:
+    """Spawn a detached background pentagemd daemon if none is listening on pipe_name."""
+    cmd = [sys.executable, "-m", "pentagem.cli", "daemon", "start", "--pipe-name", pipe_name]
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if sys.platform != "win32":
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        return int(proc.pid)
+
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    kernel32.CreateMutexW.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+    kernel32.ReleaseMutex.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    mutex = kernel32.CreateMutexW(None, False, "Local\\pentagem_mcp_spawn_lock")
+    if mutex:
+        kernel32.WaitForSingleObject(mutex, 5000)
+    try:
+        if _wait_for_pipe_ready(pipe_name, timeout_ms=60):
+            return 0
+        detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+        new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+        no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        popen_kwargs["creationflags"] = detached | new_group | no_window
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        _wait_for_pipe_ready(pipe_name, timeout_ms=2500)
+        return int(proc.pid)
+    finally:
+        if mutex:
+            kernel32.ReleaseMutex(mutex)
+            kernel32.CloseHandle(mutex)
+
+
+def connect_or_start_mcp_pipe(
+    pipe_name: str = PIPE_NAME,
+    *,
+    opener: Callable[..., Any] | None = None,
+    daemon_spawner: Callable[[str], int] | None = None,
+) -> Any:
+    """Connect to pentagemd Named Pipe, auto-spawning a detached daemon on winerror=2."""
+    open_fn = opener or open_windows_named_pipe
+    try:
+        return open_fn(pipe_name, max_attempts=2, initial_backoff_ms=50, max_backoff_ms=100)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != _ERROR_FILE_NOT_FOUND and "winerror=2" not in str(exc):
+            raise
+    spawner = daemon_spawner or spawn_detached_mcp_daemon
+    spawner(pipe_name)
+    return open_fn(pipe_name, max_attempts=20, initial_backoff_ms=100, max_backoff_ms=500)
 
 
 def main() -> int:
