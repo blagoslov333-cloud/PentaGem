@@ -12,6 +12,15 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from pentagem.adapters_cdp import (
+    CDP_PIPE_NAME,
+    CdpGeminiAppAdapter,
+    CdpNotebookChatAdapter,
+    CdpNotebookStudioAdapter,
+    CdpRpcClientPort,
+    CdpSupervisorUnavailableError,
+    Win32CdpPipeClient,
+)
 from pentagem.adapters_rest import (
     HttpxColabApiAdapter,
     HttpxColabProxyStreamAdapter,
@@ -322,6 +331,8 @@ def build_default_mcp_server(
     colab_service: ColabComputeService | None = None,
     studio_service: NotebookStudioService | None = None,
     gemini_service: GeminiAppBridgeService | None = None,
+    cdp_pipe_name: str = CDP_PIPE_NAME,
+    cdp_client: CdpRpcClientPort | None = None,
 ) -> McpPipeServer:
     """Build a 6-tool McpPipeServer with fail-closed attestation and lazy REST bridges."""
     root = state_dir or (Path.home() / ".pentagem")
@@ -357,12 +368,29 @@ def build_default_mcp_server(
     state: dict[str, Any] = {
         "notebook": notebook_service,
         "colab": colab_service,
+        "studio": studio_service,
+        "gemini": gemini_service,
+        "cdp_client": cdp_client,
         "reap_checked": False,
     }
 
+    def _get_cdp_client() -> CdpRpcClientPort | None:
+        if state["cdp_client"] is not None:
+            return state["cdp_client"]
+        if (root / "chrome-profile").is_dir():
+            cli = Win32CdpPipeClient(pipe_name=cdp_pipe_name, max_attempts=2)
+            state["cdp_client"] = cli
+            return cli
+        return None
+
     def _get_notebook_service() -> NotebookSyncService | None:
         if state["notebook"] is not None:
-            return state["notebook"]
+            svc: NotebookSyncService = state["notebook"]
+            if svc._cdp is None:  # noqa: SLF001
+                cdp_cli = _get_cdp_client()
+                if cdp_cli is not None:
+                    svc._cdp = CdpNotebookChatAdapter(cdp_cli)  # noqa: SLF001
+            return svc
         oauth_info = build_lazy_oauth_manager(
             root,
             secret_store=dpapi,
@@ -374,13 +402,43 @@ def build_default_mcp_server(
             return None
         mgr, _quota_project = oauth_info
         rest_adapter = HttpxNotebookRestAdapter(mgr, client=http_client)
+        cdp_cli = _get_cdp_client()
+        chat_port = CdpNotebookChatAdapter(cdp_cli) if cdp_cli is not None else None
         svc = NotebookSyncService(
             rest_port=rest_adapter,
-            cdp_port=None,
+            cdp_port=chat_port,
             asset_cache=cache,
             attestation=None,
         )
         state["notebook"] = svc
+        return svc
+
+    def _get_studio_service() -> NotebookStudioService | None:
+        if state["studio"] is not None:
+            return state["studio"]
+        cdp_cli = _get_cdp_client()
+        if cdp_cli is None:
+            return None
+        svc = NotebookStudioService(
+            studio_port=CdpNotebookStudioAdapter(cdp_cli),
+            asset_cache=cache,
+            attestation=None,
+        )
+        state["studio"] = svc
+        return svc
+
+    def _get_gemini_service() -> GeminiAppBridgeService | None:
+        if state["gemini"] is not None:
+            return state["gemini"]
+        cdp_cli = _get_cdp_client()
+        if cdp_cli is None:
+            return None
+        svc = GeminiAppBridgeService(
+            gemini_port=CdpGeminiAppAdapter(cdp_cli),
+            asset_cache=cache,
+            attestation=None,
+        )
+        state["gemini"] = svc
         return svc
 
     def _get_colab_service() -> ColabComputeService | None:
@@ -483,6 +541,7 @@ def build_default_mcp_server(
         surface: CloudSurface,
         tool_label: str,
         req_hash: str,
+        remediation: str | None = None,
     ) -> dict[str, Any]:
         env = BridgeResultEnvelope(
             status="ERROR",
@@ -490,7 +549,8 @@ def build_default_mcp_server(
             request_hash=req_hash,
             zero_paid_api_cost=True,
             error_code="AUTH_REQUIRED",
-            remediation=(
+            remediation=remediation
+            or (
                 f"Live {surface} runtime adapter is not initialized in pentagemd; "
                 "set PENTAGEM_OAUTH_CLIENT_ID and complete `pentagem-cli auth google` "
                 "and `pentagem-cli auth chrome` first."
@@ -533,26 +593,37 @@ def build_default_mcp_server(
                 return hit
             return _auth_required_envelope("notebook", tool_label, req_hash)
 
-        env = svc.handle(
-            action=clean.get("action"),
-            notebook_id=clean.get("notebook_id"),
-            title=clean.get("title"),
-            body=clean.get("body"),
-            question=clean.get("question"),
-            slug=clean.get("slug"),
-            version=clean.get("version"),
-            page_size=clean.get("page_size"),
-            file_paths=clean.get("file_paths"),
-            urls=clean.get("urls"),
-            drive_urls=clean.get("drive_urls"),
-            inline_markdown=clean.get("inline_markdown"),
-            include_second_brain=bool(clean.get("include_second_brain", False)),
-            force_refresh=bool(clean.get("force_refresh", False)),
-            async_queue=bool(clean.get("async_queue", False)),
-            workspace_root=ws,
-            trusted_ctx=None,
-        )
-        return _json_safe(asdict(env))
+        try:
+            env = svc.handle(
+                action=clean.get("action"),
+                notebook_id=clean.get("notebook_id"),
+                title=clean.get("title"),
+                body=clean.get("body"),
+                question=clean.get("question"),
+                slug=clean.get("slug"),
+                version=clean.get("version"),
+                page_size=clean.get("page_size"),
+                file_paths=clean.get("file_paths"),
+                urls=clean.get("urls"),
+                drive_urls=clean.get("drive_urls"),
+                inline_markdown=clean.get("inline_markdown"),
+                include_second_brain=bool(clean.get("include_second_brain", False)),
+                force_refresh=bool(clean.get("force_refresh", False)),
+                async_queue=bool(clean.get("async_queue", False)),
+                workspace_root=ws,
+                trusted_ctx=None,
+            )
+            return _json_safe(asdict(env))
+        except (CdpSupervisorUnavailableError, OSError):
+            return _auth_required_envelope(
+                "notebook",
+                tool_label,
+                req_hash,
+                remediation=(
+                    "pentagem-cdp-supervisor is offline; complete `pentagem-cli auth chrome` "
+                    "and start `pentagem-cli cdp start`."
+                ),
+            )
 
     def _colab_handler(name: str, args: dict[str, Any]) -> dict[str, Any]:
         ws, clean = _authorize(name, args, "colab")
@@ -590,8 +661,11 @@ def build_default_mcp_server(
         hit = _cache_before_gate(req_hash, tool_label, clean, ws)
         if hit is not None:
             return hit
-        if studio_service is not None:
-            env = studio_service.handle(
+        svc = _get_studio_service()
+        if svc is None:
+            return _auth_required_envelope("notebook", tool_label, req_hash)
+        try:
+            env = svc.handle(
                 notebook_id=str(clean.get("notebook_id", "")),
                 artifact_kind=str(clean.get("artifact_kind", "")),
                 custom_prompt=clean.get("custom_prompt"),
@@ -603,7 +677,16 @@ def build_default_mcp_server(
                 trusted_ctx=None,
             )
             return _json_safe(asdict(env))
-        return _auth_required_envelope("notebook", tool_label, req_hash)
+        except (CdpSupervisorUnavailableError, OSError):
+            return _auth_required_envelope(
+                "notebook",
+                tool_label,
+                req_hash,
+                remediation=(
+                    "pentagem-cdp-supervisor is offline; complete `pentagem-cli auth chrome` "
+                    "and start `pentagem-cli cdp start`."
+                ),
+            )
 
     def _gemini_handler(name: str, args: dict[str, Any]) -> dict[str, Any]:
         ws, clean = _authorize(name, args, "gemini_app")
@@ -612,8 +695,11 @@ def build_default_mcp_server(
         hit = _cache_before_gate(req_hash, tool_label, clean, ws)
         if hit is not None:
             return hit
-        if gemini_service is not None:
-            env = gemini_service.handle(
+        svc = _get_gemini_service()
+        if svc is None:
+            return _auth_required_envelope("gemini_app", tool_label, req_hash)
+        try:
+            env = svc.handle(
                 tool=str(clean.get("tool", "")),
                 prompt=str(clean.get("prompt", "")),
                 aspect_ratio=clean.get("aspect_ratio"),
@@ -629,7 +715,16 @@ def build_default_mcp_server(
                 trusted_ctx=None,
             )
             return _json_safe(asdict(env))
-        return _auth_required_envelope("gemini_app", tool_label, req_hash)
+        except (CdpSupervisorUnavailableError, OSError):
+            return _auth_required_envelope(
+                "gemini_app",
+                tool_label,
+                req_hash,
+                remediation=(
+                    "pentagem-cdp-supervisor is offline; complete `pentagem-cli auth chrome` "
+                    "and start `pentagem-cli cdp start`."
+                ),
+            )
 
     handlers: dict[str, ToolHandler] = {
         "bridge_asset_lookup": _asset_lookup_handler,

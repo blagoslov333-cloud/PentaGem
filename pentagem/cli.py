@@ -18,6 +18,14 @@ from pathlib import Path
 from typing import Any, TextIO
 from urllib.parse import parse_qs, urlparse
 
+from pentagem.adapters_cdp import (
+    CDP_PIPE_NAME,
+    CdpRpcClientPort,
+    CdpSupervisorUnavailableError,
+    Win32CdpPipeClient,
+    default_chrome_executable,
+    serve_cdp_supervisor_pipe,
+)
 from pentagem.airgap import AirgapAllowlist, AirgapPolicyLoader
 from pentagem.chrome_auth import ChromeCleanAuthBootstrap
 from pentagem.cutover import CutoverManager
@@ -35,11 +43,6 @@ _TERMINAL_OR_GATE_STATES = {
     JobState.QUARANTINED,
     JobState.FAILED,
 }
-
-_CHROME_CANDIDATES = (
-    Path(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
-    Path(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
-)
 
 
 class _SystemClock:
@@ -66,10 +69,7 @@ def _emit(out: TextIO, payload: dict[str, Any]) -> None:
 
 
 def _default_chrome_exe() -> str | Path:
-    for candidate in _CHROME_CANDIDATES:
-        if candidate.is_file():
-            return candidate
-    return "chrome"
+    return default_chrome_executable()
 
 
 def _is_pid_running(pid: int) -> bool:
@@ -77,13 +77,25 @@ def _is_pid_running(pid: int) -> bool:
         return False
     if sys.platform == "win32":
         import ctypes
+        from ctypes import wintypes
 
-        process_query_limited = 0x1000
-        handle = ctypes.windll.kernel32.OpenProcess(process_query_limited, False, pid)
+        kernel32 = ctypes.windll.kernel32
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(0x1000, False, pid)
         if not handle:
             return False
-        ctypes.windll.kernel32.CloseHandle(handle)
-        return True
+        try:
+            code = wintypes.DWORD(0)
+            ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+            return bool(ok and int(code.value) == 259)
+        finally:
+            kernel32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
         return True
@@ -120,6 +132,17 @@ def _build_parser() -> argparse.ArgumentParser:
     daemon_p.add_argument("action", choices=["start", "stop", "status"])
     daemon_p.add_argument("--state-dir", type=Path, default=Path.home() / ".pentagem")
     daemon_p.add_argument("--pipe-name", default=PIPE_NAME)
+
+    cdp_p = sub.add_parser("cdp")
+    cdp_p.add_argument("action", choices=["start", "status", "stop", "open-tab", "close-tab"])
+    cdp_p.add_argument("--state-dir", type=Path, default=Path.home() / ".pentagem")
+    cdp_p.add_argument("--pipe-name", default=CDP_PIPE_NAME)
+    cdp_p.add_argument(
+        "--profile-dir", type=Path, default=Path.home() / ".pentagem" / "chrome-profile"
+    )
+    cdp_p.add_argument("--chrome-exe", default=None)
+    cdp_p.add_argument("--url", default="about:blank")
+    cdp_p.add_argument("--target-id", default=None)
 
     quota_p = sub.add_parser("quota")
     quota_p.add_argument("action", choices=["status", "reset"])
@@ -450,21 +473,13 @@ def _handle_daemon(
             if pid_file.exists():
                 pid_file.unlink()
 
-    pid = int(pid_file.read_text(encoding="utf-8").strip()) if pid_file.is_file() else None
-    running = _is_pid_running(pid) if pid is not None else False
-
     if args.action == "stop":
-        stopped = False
-        if pid is not None and running:
-            try:
-                os.kill(pid, signal.SIGTERM)
-                stopped = True
-            except OSError:
-                stopped = False
-        if pid_file.is_file():
-            pid_file.unlink()
+        stopped, pid = _stop_pid_file(pid_file)
         _emit(out, {"command": "daemon", "action": "stop", "stopped": stopped, "pid": pid})
         return 0
+
+    pid = int(pid_file.read_text(encoding="utf-8").strip()) if pid_file.is_file() else None
+    running = _is_pid_running(pid) if pid is not None else False
 
     wal = WalSagaStore(args.state_dir / "pentagem_wal.db", clock=clock)
     active_leases = 0
@@ -489,6 +504,92 @@ def _handle_daemon(
             "active_gpu_leases": active_leases,
         },
     )
+    return 0
+
+
+def _stop_pid_file(pid_file: Path) -> tuple[bool, int | None]:
+    pid = int(pid_file.read_text(encoding="utf-8").strip()) if pid_file.is_file() else None
+    running = _is_pid_running(pid) if pid is not None else False
+    stopped = False
+    if pid is not None and running:
+        try:
+            os.kill(pid, signal.SIGTERM)
+            stopped = True
+        except OSError:
+            stopped = False
+    if pid_file.is_file():
+        pid_file.unlink()
+    return stopped, pid
+
+
+def _handle_cdp(
+    args: argparse.Namespace,
+    *,
+    out: TextIO,
+    cdp_client: CdpRpcClientPort | None = None,
+) -> int:
+    args.state_dir.mkdir(parents=True, exist_ok=True)
+    pid_file = args.state_dir / "cdp_supervisor.pid"
+
+    if args.action == "start":
+        pid_file.write_text(str(os.getpid()), encoding="utf-8")
+        try:
+            return serve_cdp_supervisor_pipe(
+                pipe_name=args.pipe_name,
+                chrome_executable=args.chrome_exe or _default_chrome_exe(),
+                profile_dir=args.profile_dir,
+            )
+        finally:
+            if pid_file.exists():
+                pid_file.unlink()
+
+    if args.action == "stop":
+        stopped, pid = _stop_pid_file(pid_file)
+        _emit(out, {"command": "cdp", "action": "stop", "stopped": stopped, "pid": pid})
+        return 0
+
+    client: CdpRpcClientPort = cdp_client or Win32CdpPipeClient(
+        pipe_name=args.pipe_name, max_attempts=2
+    )
+
+    if args.action == "status":
+        pid = int(pid_file.read_text(encoding="utf-8").strip()) if pid_file.is_file() else None
+        running = _is_pid_running(pid) if pid is not None else False
+        health: dict[str, Any] = {}
+        if cdp_client is not None or running:
+            try:
+                health = client.call("health", {})
+                running = True
+            except CdpSupervisorUnavailableError:
+                pass
+        elif pid_file.exists() and not running:
+            pid_file.unlink()
+        _emit(
+            out,
+            {
+                "command": "cdp",
+                "action": "status",
+                "running": running,
+                "pid": pid,
+                "pipe_name": args.pipe_name,
+                "chrome_pid": health.get("pid"),
+                "chrome_alive": bool(health.get("alive", False)),
+                "tcp_ports_open": int(health.get("tcp_ports_open", 0)),
+                "active_tabs": int(health.get("active_tabs", 0)),
+            },
+        )
+        return 0
+
+    if args.action == "open-tab":
+        res = client.call("open_background_tab", {"url": args.url})
+        _emit(out, {"command": "cdp", "action": "open-tab", **res})
+        return 0
+
+    if not args.target_id:
+        _emit(out, {"command": "cdp", "action": "close-tab", "error": "--target-id is required"})
+        return 2
+    res = client.call("close_tab", {"targetId": args.target_id})
+    _emit(out, {"command": "cdp", "action": "close-tab", **res})
     return 0
 
 
@@ -628,6 +729,7 @@ def main(
     oauth_http: OAuthHttpPort | None = None,
     browser_launcher: BrowserLauncherPort | None = None,
     clock: ClockPort | None = None,
+    cdp_client: CdpRpcClientPort | None = None,
 ) -> int:
     """Entrypoint for pentagem-cli."""
     out = stdout or sys.stdout
@@ -653,6 +755,9 @@ def main(
 
     if args.command == "daemon":
         return _handle_daemon(args, dpapi=dpapi, clock=clk, out=out)
+
+    if args.command == "cdp":
+        return _handle_cdp(args, out=out, cdp_client=cdp_client)
 
     if args.command == "quota":
         return _handle_quota(args, clock=clk, out=out)

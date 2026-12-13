@@ -1,56 +1,50 @@
 # PentaGem (AI⁵) — Проверка на състоянието и HITL Наръчник за Слайсове `010` и `011`
 
-> **Важно за теб:** Ти **все още НЕ си започвал** живите стъпки на `010` и `011` — и двата файла си стоят чакащи в `issues/`, а на компютъра ти още ги няма нито `.pentagem\`, нито папките в `G:\My Drive\Penta_OS\`, нито инсталиран `pentagem` плъгин. Досега работата беше само подготовка на кода (AFK). Наръчникът оттук надолу ти показва **точно кое е готово, кое липсва и точния ред от стъпки**.
+> **Текущ статус (`010`):** Стъпки **1.1 → 1.2 → 1.3 → 1.4а → 1.5 → 1.6 → 1.7** и **Фаза B2** (`pentagem-cdp-supervisor` + CDP адаптерите) са завършени. Остава само **Стъпка 1.4б** (живата проверка на Chrome за 0 TCP порта и 0 кражба на фокус) и затваряне на `010` (**Стъпка 1.8**) преди `011`.
 
 ---
 
 ## Къде сме точно в момента (Проверено състояние на репото и машината)
 
-### Готово в кода и инструментариума (100% AFK, тествано 3×)
+### Готово (AFK + завършени HITL стъпки от `010`)
 - [x] **Всички 9 AFK слайса (`001`–`009`)** са завършени и преместени в `issues/done`.
-- [x] **Секция 0, т.1 (`c0ee932`):** CLI командите вече не са заглушки — `pentagem/cli.py`, `pentagem/hooks.py`, `pentagem/nightly_runner.py` и 4-те моста/услуги са свързани, а `pentagem-cli.exe`, `pentagemd.exe` и `pentagem-mcp-proxy.exe` са инсталирани в PATH.
-- [x] **Секция 0, т.2 (`8c28b7b` — Вариант 1 / Фаза A + B1):** Закален 64-битов Win32 Named Pipe сървър с 8 нишки и строг SID DACL (`pentagem/mcp_pipe.py`), 53-редов stateless `stdio` proxy (`pentagem/mcp_proxy.py`), fail-closed атестация за всички 6 инструмента, чист `Cache-Before-Gate` хеш и лениви `httpx` REST адаптери (`pentagem/adapters_rest.py`) за `Notebook v1` и `Colab v1beta`.
-- [x] **Тестове и формални гаранции:** `68 passed` (`pytest -m "not hitl"`), `ruff check .` без грешки, а 4-те PVQ Triad ядра (`002`, `005`, `006`, `007`) са запечатани в `.formal/invariants.lock` и `SPEC_AUDIT.md`.
-- [x] **Готова локална среда на Windows 11:** 64-bit Chrome (`C:\Program Files\Google\Chrome\Application\chrome.exe`) и `G:\My Drive` са налични; 0 PentaGem Chrome процеси; 0 процеси на `:9333`.
+- [x] **Секция 0, т.1 (`c0ee932`):** CLI командите са свързани (`pentagem/cli.py`, `pentagem/hooks.py`, `pentagem/nightly_runner.py`, 4-те услуги), а `pentagem-cli.exe`, `pentagemd.exe`, `pentagem-mcp-proxy.exe` и `pentagem-cdp-supervisor.exe` са в PATH.
+- [x] **Секция 0, т.2 (`8c28b7b` — Вариант 1 / Фаза A + B1) + OAuth (`68a5900`) + Фаза B2:** Закален 64-битов `pentagemd` Named Pipe сървър (`pentagem/mcp_pipe.py`), 53-редов `stdio` proxy (`pentagem/mcp_proxy.py`), REST адаптери (`pentagem/adapters_rest.py`), **отделен Zero-TCP CDP Supervisor** (`pentagem/adapters_cdp.py`, `\\.\pipe\pentagem_cdp`, Win32 `CreateProcessW` + FD 3/4 pipe + `SW_SHOWMINNOACTIVE`), DPAPI Desktop `client_secret` и `127.0.0.1:8765/callback` сървър.
+- [x] **Стъпки 1.1 → 1.4а & 1.5 → 1.7 на живо (`010`):**
+  - `trigem-distillery-2026` с активирани `drive`, `notebook`, `colaboratory` API (`$0` billing protection).
+  - `oauth_token.dpapi` (998 B, `0` plaintext токени) и чист `chrome-profile` в `%USERPROFILE%\.pentagem\`.
+  - Жив `pentagemd` демон (`\\.\pipe\pentagem_mcp`, `0` TCP портове), жив `Notebook v1` тест (`10` notebooks) и `AutoQuotaPacer` (`available_cu=900`, `reserve_floor_cu=300`).
+  - Създадени и проверени `G:\My Drive\Penta_OS\` зони (`G:\My Drive\PentaGem (AI⁵)\` е непокътната), подписан `nightly_queue.yaml`, генериран `Morning_Briefing_20261213.md` и регистрирана задача `PentaGem_Nightly_0200_AFK` (`Ready` за `02:00`).
 
-### Все още НЕ е направено на твоята машина (твоят ред започва оттук!)
-- [ ] **Issue `010`** стои незатворен в `issues/010-hitl-live-oauth-chrome-and-smoke-verification.md`:
-  - Папката `%USERPROFILE%\.pentagem\` **още не съществува** (няма `oauth_token.dpapi`, `chrome-profile`, `nightly_queue.yaml`).
-  - `PENTAGEM_OAUTH_CLIENT_ID` и `PENTAGEM_QUOTA_PROJECT` **не са зададени**.
-  - Папките в `G:\My Drive\Penta_OS\` **още не са създадени** (`G:\My Drive\PentaGem (AI⁵)\` си е недокосната).
-  - Нощната задача `PentaGem_Nightly_0200_AFK` в Windows Task Scheduler **не е регистрирана**.
-- [ ] **Issue `011`** стои незатворен в `issues/011-hitl-atomic-43-plugin-cutover.md`:
-  - Плъгинът `pentagem` **още не е инсталиран** в `%USERPROFILE%\.gemini\config\plugins\`; `trigem` и `colab-mcp` все още са на диска.
+### Все още остава да се завърши
+- [ ] **Issue `010` финал (`1.4б` → `1.8`):** Жива проверка на `pentagem-cdp-supervisor` (0 слушащи CDP TCP портове, `--remote-debugging-pipe`, `0` кражба на фокус) и преместване на `010` в `issues/done/`.
+- [ ] **Преди `011` (AFK):** Преместване на правилата в `plugin/rules/AGENTS.md`, command-формат на `plugin/hooks.json` и сваляне на rule токените под `< 10,000`.
+- [ ] **Issue `011` (`issues/011-hitl-atomic-43-plugin-cutover.md`):** Cutover `--verify`, snapshot, `--dry-run`, одобрен `--apply`, превключване в Plugins Manager (`pentagem` ON, `trigem` + `colab-mcp` OFF) и пост-cutover одит.
 
 ---
 
-## 3 важни технически неща, които агентът трябва да дооправи преди съответните стъпки
+## Важни технически бележки преди `011`
 
 > [!WARNING]
-> **За да няма изненади на живо**, имай предвид тези 3 реални празнини, открити при пълната проверка на кода:
+> Фаза B2 (`pentagem-cdp-supervisor` + CDP адаптерите) вече е построена; за `011` остават само следните 2 неща:
 
-1. **Преди Стъпка 1.4б (`010` — Жив Chrome Zero-TCP Supervisor):**
-   - В момента `pentagemd` управлява локалните инструменти (`bridge_asset_lookup`, `pentagem_control`) и REST адаптерите (`Notebook v1`, `Colab v1beta`), но **Фаза B2 (`pentagem-cdp-supervisor` с Win32 `CreateProcessW` + FD 3/4 pipe + `SW_SHOWMINNOACTIVE`, плюс браузърните адаптери за `bridge_gemini_app`, `bridge_notebook_studio` и `notebook_chat`) все още не е построена** — оставихме я за след твоя `auth chrome` в Стъпка 1.3, за да не гадаем DOM селекторите на сляпо.
-   - Затова в `010` първо минаваш **1.1 → 1.2 → 1.3 → 1.4а (`pentagemd` тест) → 1.5 → 1.6 → 1.7**, после казваш на агента да построи **Фаза B2**, и чак тогава проверяваш **1.4б** и затваряш `010`.
-2. **Преди `011` (Секция 0.3 — Antigravity формат на `plugin/`):**
+1. **Преди `011` (Секция 0.3 — Antigravity формат на `plugin/`):**
    - При сравнение с работещия плъгин `quadgate` се виждат 2 несъответствия в папка `plugin`:
      - Правилата в момента са в `plugin/AGENTS.md`, а Antigravity чете правилата от `plugin/rules/AGENTS.md`.
      - `plugin/hooks.json` в момента ползва `"handler": "pentagem.hooks:..."`, а реалният Antigravity формат изисква `"type": "command"` (Python команда, която чете и връща JSON по stdin/stdout).
-   - **Действие преди `011`:** Казваш на агента: *„Премести правилата в `plugin/rules/AGENTS.md` и оправи `plugin/hooks.json` в реалния Antigravity command формат“* (100% AFK задача, без нужда от твой HITL).
-3. **Преди `011` (Бюджетът `< 10,000` rule токена):**
+   - **Действие преди `011`:** След като затворим `010`, казваш на агента: *„Оправи Antigravity формата на `plugin/rules/AGENTS.md` и `plugin/hooks.json`“* (100% AFK задача, без нужда от твой HITL).
+2. **Преди `011` (Бюджетът `< 10,000` rule токена):**
    - Проверката `pentagem-cli cutover --verify --extra-rules-dir "$env:USERPROFILE\.gemini\config\plugins"` в момента връща **`12,343` токена** при лимит `10,000` (самият PentaGem е ~83 токена; останалите `12,269` идват от 21 файла на други плъгини на диска, включително изключени).
    - Преди `011` трябва или да деинсталираш неизползвани плъгини през **Antigravity Plugins Manager**, или да кажеш на агента да добави филтър в `cutover --verify`, който брои само активните плъгини.
 
 ---
 
-## Какво точно да направиш следващия път (Кратък ред на стъпките)
+## Какво точно следва (Кратък ред на стъпките)
 
-1. **Стъпки 1.1 → 1.2 → 1.3 от `010` (твой HITL):** Проверяваш pre-flight (`68 passed`), влизаш веднъж в Google OAuth (`auth google`) и веднъж в чист Chrome (`auth chrome`).
-2. **Стъпки 1.4а → 1.5 → 1.6 → 1.7 от `010` (живи проверки):** Пускаш `pentagemd`, пробваш `Notebook v1` / `Colab v1beta` / `AutoQuotaPacer`, създаваш папките в `G:\My Drive\Penta_OS\` и регистрираш нощната задача за `02:00`.
-3. **Казваш на агента (AFK, без HITL):** *„Построй Фаза B2 (`pentagem-cdp-supervisor` + CDP адаптерите) и оправи Antigravity формата на `plugin/rules/AGENTS.md` и `plugin/hooks.json`“*.
-4. **Стъпка 1.4б + 1.8 (затваряне на `010`):** Потвърждаваш 0 слушащи TCP порта на Chrome и 0 кражба на фокус на живо, след което местиш `010` в `issues/done/`.
-5. **Оправяне на `< 10,000` токена + `011` (Стъпки 2.1 → 2.4):** Snapshot → `--dry-run` → `--apply` → през **Plugins Manager** включваш `pentagem` и изключваш `trigem` + `colab-mcp`.
-6. **Стъпка 2.6 (затваряне на `011`):** Проверяваш 6-те MCP инструмента и 0 `:9333`, местиш `011` в `issues/done/` — всичко е завършено.
+1. **Стъпка 1.4б + 1.8 (затваряне на `010`):** Стартираш `pentagem-cli cdp start`, отваряш пробен фонов таб, потвърждаваш 0 слушащи TCP порта на Chrome и 0 кражба на фокус на живо, след което местиш `010` в `issues/done/`.
+2. **Преди `011` (AFK от агента):** Оправяне на `plugin/rules/AGENTS.md`, `plugin/hooks.json` и филтъра за `< 10,000` rule токена.
+3. **`011` (Стъпки 2.1 → 2.4):** Snapshot → `--dry-run` → `--apply` → през **Plugins Manager** включваш `pentagem` и изключваш `trigem` + `colab-mcp`.
+4. **Стъпка 2.6 (затваряне на `011`):** Проверяваш 6-те MCP инструмента и 0 `:9333`, местиш `011` в `issues/done/` — всичко е завършено.
 
 ---
 
@@ -147,26 +141,33 @@ python specs\007_colab_compute_triad.py
    ```
    **Очакван резултат:** JSON с `"running": true`, `"pipe_name": "\\\\.\\pipe\\pentagem_mcp"`, `"active_gpu_leases": 0`.
 
-#### Стъпка 1.4б — Проверка на живия Zero-TCP Chrome Supervisor *(изпълнява се СЛЕД като агентът построи Фаза B2)*
-След като кажеш на агента да изгради `pentagem-cdp-supervisor` (Фаза B2 след Стъпка 1.3), отвори фонов таб и остави курсора си в терминала/редактора. Провери в PowerShell, че Chrome процесът **няма нито един слушащ TCP порт**:
-```powershell
-# Намери Chrome процесите, стартирани с --user-data-dir от .pentagem\chrome-profile
-Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" |
-  Where-Object { $_.CommandLine -like '*chrome-profile*' } |
-  Select-Object ProcessId, CommandLine
+#### Стъпка 1.4б — Проверка на живия Zero-TCP Chrome Supervisor *(готова за изпълнение след Фаза B2)*
+1. В **нов PowerShell прозорец** стартирай изолирания Zero-TCP CDP supervisor (остави го да работи в този прозорец, без `Ctrl+C`):
+   ```powershell
+   pentagem-cli cdp start
+   ```
+2. В **другия PowerShell прозорец** остави курсора си в терминала, отвори един фонов таб и провери, че Chrome процесът има `--remote-debugging-pipe`, `0` `--remote-debugging-port` и **`0` слушащи TCP портове**:
+   ```powershell
+   pentagem-cli cdp status
+   pentagem-cli cdp open-tab --url "https://example.com"
 
-# За всеки намерен ProcessId провери netstat за LISTENING TCP портове:
-$pids = (Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" |
-  Where-Object { $_.CommandLine -like '*chrome-profile*' }).ProcessId
-netstat -ano | Select-String "LISTENING" | Where-Object {
-  $line = $_.Line
-  $pids | Where-Object { $line -match "\s+$_\s*$" }
-}
-```
+   $procs = Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" |
+     Where-Object { $_.CommandLine -like '*chrome-profile*' }
+   $procs | Select-Object ProcessId, CommandLine | Format-List
+
+   $pids = $procs.ProcessId
+   $tcpHits = @(netstat -ano | Select-String "LISTENING" | Where-Object {
+     $line = $_.Line
+     $pids | Where-Object { $line -match "\s+$_\s*$" }
+   })
+   Write-Host "CHROME_TCP_LISTENING_PORTS=$($tcpHits.Count)"
+   ```
+   *(По желание затвори таба с `pentagem-cli cdp close-tab --target-id <TARGET_ID>`.)*
 **Очакван резултат:**
+- `pentagem-cli cdp open-tab` връща JSON с `"targetId"` и `"tcp_ports_open": 0`.
 - В `CommandLine` има `--remote-debugging-pipe` и **НЯМА** `--remote-debugging-port`.
-- `netstat -ano` филтърът за тези PID-ове връща **0 реда** (`0` слушащи CDP TCP порта).
-- По време на отваряне на фонов таб прозорецът на Chrome остава минимизиран (`SW_SHOWMINNOACTIVE`) и **не краде фокуса** от терминала.
+- `CHROME_TCP_LISTENING_PORTS=0` (`0` слушащи CDP TCP порта).
+- По време на отваряне на фонов таб Chrome остава минимизиран (`SW_SHOWMINNOACTIVE`) и **не краде фокуса** от терминала.
 
 ---
 
@@ -254,14 +255,14 @@ Get-ChildItem -LiteralPath 'G:\My Drive\PentaGem (AI⁵)' -Force -ErrorAction Si
 ### Стъпка 1.8 — Финален чеклист за приемане и затваряне на `010`
 
 Провери всяка точка от `issues/010-hitl-live-oauth-chrome-and-smoke-verification.md`:
-- [ ] `oauth_token.dpapi` е запечатан чрез Windows DPAPI; 0 plaintext токени на диска.
-- [ ] Clean Chrome профилът в `~/.pentagem/chrome-profile` е логнат чисто без bot/captcha грешки.
-- [ ] Фаза B2 (`pentagem-cdp-supervisor` + CDP адаптерите) е добавена от агента и 3× тествана.
+- [x] `oauth_token.dpapi` е запечатан чрез Windows DPAPI; 0 plaintext токени на диска.
+- [x] Clean Chrome профилът в `~/.pentagem/chrome-profile` е логнат чисто без bot/captcha грешки.
+- [x] Фаза B2 (`pentagem-cdp-supervisor` + CDP адаптерите) е добавена от агента и 3× тествана.
 - [ ] `netstat -ano` показва `0` слушащи CDP TCP портове за PentaGem Chrome PID-овете.
 - [ ] Отварянето на фонов таб не краде фокус (`SW_SHOWMINNOACTIVE`, `0` focus steals).
-- [ ] `Notebook v1`, `Colab v1beta` и `AutoQuotaPacer` (15% reserve floor) минават с `0` останали GPU lease-ове.
-- [ ] `G:\My Drive\Penta_OS\` зоните са достъпни за запис; `G:\My Drive\PentaGem (AI⁵)\` е непокътната.
-- [ ] Task Scheduler задачата `PentaGem_Nightly_0200_AFK` е регистрирана и Morning Briefing е генериран.
+- [x] `Notebook v1`, `Colab v1beta` и `AutoQuotaPacer` (15% reserve floor) минават с `0` останали GPU lease-ове.
+- [x] `G:\My Drive\Penta_OS\` зоните са достъпни за запис; `G:\My Drive\PentaGem (AI⁵)\` е непокътната.
+- [x] Task Scheduler задачата `PentaGem_Nightly_0200_AFK` е регистрирана и Morning Briefing е генериран.
 
 След като всичко е зелено, затвори `010`:
 ```powershell

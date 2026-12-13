@@ -52,6 +52,7 @@ dev = [
 pentagemd = "pentagem.mcp_pipe:main"
 pentagem-cli = "pentagem.cli:main"
 pentagem-mcp-proxy = "pentagem.mcp_proxy:main"
+pentagem-cdp-supervisor = "pentagem.adapters_cdp:main"
 
 [project.urls]
 Homepage = "https://github.com/blagoslov333-cloud/pentagem"
