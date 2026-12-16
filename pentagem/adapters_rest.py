@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
+import time
+import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -16,6 +20,52 @@ from pentagem.proxy_stream import validate_zero_oauth
 
 NOTEBOOK_V1_BASE_URL = "https://notebook.googleapis.com/v1"
 COLAB_V1BETA_BASE_URL = "https://colaboratory.googleapis.com/v1beta"
+
+
+def _bare_notebook_id(notebook_id: str) -> str:
+    clean = str(notebook_id or "").strip().strip("/")
+    while clean.startswith("notebooks/"):
+        clean = clean.removeprefix("notebooks/")
+    return clean
+
+
+def _build_notebook_source_payload(src: dict[str, object]) -> dict[str, object]:
+    if src.get("type") == "inline" or "body" in src or "textContent" in src:
+        title = str(src.get("title") or src.get("displayName") or "source.md")[:500]
+        mime = str(src.get("mimeType") or "text/markdown")
+        raw_tc = src.get("textContent")
+        content = (
+            str(raw_tc.get("content", ""))
+            if isinstance(raw_tc, dict)
+            else str(src.get("body", ""))
+        )
+        return {
+            "displayName": title,
+            "mimeType": mime,
+            "textContent": {"content": content},
+        }
+    if src.get("type") == "file" and isinstance(src.get("path"), str):
+        p = Path(str(src["path"]))
+        text = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else str(src["path"])
+        return {
+            "displayName": p.name[:500],
+            "mimeType": "text/markdown",
+            "textContent": {"content": text},
+        }
+    return dict(src)
+
+
+def _tier_to_runtime_spec(tier: str) -> dict[str, str]:
+    clean = tier.strip().upper()
+    if clean == "CPU":
+        return {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"}
+    if clean in {"V5E1", "V6E1"}:
+        return {"variant": "VARIANT_TPU", "accelerator": clean, "shape": "SHAPE_STANDARD"}
+    return {
+        "variant": "VARIANT_GPU",
+        "accelerator": clean or "T4",
+        "shape": "SHAPE_STANDARD",
+    }
 
 
 class _HttpxOAuthPort:
@@ -55,25 +105,45 @@ class HttpxNotebookRestAdapter:
         resp = self._client.post(
             f"{self._base_url}/notebooks",
             headers=self._headers(),
-            json={"title": title},
+            json={"displayName": title[:500]},
         )
         resp.raise_for_status()
         data = dict(resp.json())
         if "notebook_id" not in data and isinstance(data.get("name"), str):
             data["notebook_id"] = str(data["name"]).rsplit("/", 1)[-1]
-        data.setdefault("title", title)
+        data.setdefault("title", str(data.get("displayName") or title))
         return data
 
     def get_notebook(self, notebook_id: str) -> dict[str, object] | None:
+        bare_id = _bare_notebook_id(notebook_id)
         resp = self._client.get(
-            f"{self._base_url}/notebooks/{notebook_id}",
+            f"{self._base_url}/notebooks/{bare_id}",
             headers=self._headers(),
         )
         if resp.status_code == 404:
             return None
         resp.raise_for_status()
         data = dict(resp.json())
-        data.setdefault("notebook_id", notebook_id)
+        data.setdefault("notebook_id", bare_id)
+        if "displayName" in data and "title" not in data:
+            data["title"] = data["displayName"]
+        if "sources" not in data:
+            src_resp = self._client.get(
+                f"{self._base_url}/notebooks/{bare_id}/sources",
+                headers=self._headers(),
+            )
+            if src_resp.status_code == 200:
+                payload = src_resp.json()
+                raw_sources = payload.get("sources", []) if isinstance(payload, dict) else []
+                normalized: list[dict[str, object]] = []
+                for item in raw_sources:
+                    if not isinstance(item, dict):
+                        continue
+                    src = dict(item)
+                    if "source_id" not in src and isinstance(src.get("name"), str):
+                        src["source_id"] = str(src["name"]).rsplit("/", 1)[-1]
+                    normalized.append(src)
+                data["sources"] = normalized
         return data
 
     def list_notebooks(self, page_size: int | None = None) -> list[dict[str, object]]:
@@ -86,26 +156,39 @@ class HttpxNotebookRestAdapter:
         resp.raise_for_status()
         payload = resp.json()
         notebooks = payload.get("notebooks", []) if isinstance(payload, dict) else []
-        return [dict(item) for item in notebooks if isinstance(item, dict)]
+        out: list[dict[str, object]] = []
+        for item in notebooks:
+            if not isinstance(item, dict):
+                continue
+            row = dict(item)
+            if "notebook_id" not in row and isinstance(row.get("name"), str):
+                row["notebook_id"] = str(row["name"]).rsplit("/", 1)[-1]
+            if "title" not in row and isinstance(row.get("displayName"), str):
+                row["title"] = row["displayName"]
+            out.append(row)
+        return out
 
     def update_notebook(self, notebook_id: str, title: str) -> dict[str, object]:
+        bare_id = _bare_notebook_id(notebook_id)
         resp = self._client.patch(
-            f"{self._base_url}/notebooks/{notebook_id}",
+            f"{self._base_url}/notebooks/{bare_id}",
             headers=self._headers(),
-            json={"title": title},
+            params={"updateMask": "displayName"},
+            json={"displayName": title[:500]},
         )
         resp.raise_for_status()
         data = dict(resp.json())
-        data.setdefault("notebook_id", notebook_id)
-        data.setdefault("title", title)
+        data.setdefault("notebook_id", bare_id)
+        data.setdefault("title", str(data.get("displayName") or title))
         return data
 
     def delete_notebook(self, notebook_id: str) -> bool:
+        bare_id = _bare_notebook_id(notebook_id)
         resp = self._client.delete(
-            f"{self._base_url}/notebooks/{notebook_id}",
+            f"{self._base_url}/notebooks/{bare_id}",
             headers=self._headers(),
         )
-        if resp.status_code == 404:
+        if resp.status_code in (404, 501):
             return False
         resp.raise_for_status()
         return 200 <= resp.status_code < 300
@@ -113,19 +196,27 @@ class HttpxNotebookRestAdapter:
     def add_sources(
         self, notebook_id: str, sources: list[dict[str, object]]
     ) -> list[dict[str, object]]:
-        resp = self._client.post(
-            f"{self._base_url}/notebooks/{notebook_id}/sources:batchCreate",
-            headers=self._headers(),
-            json={"sources": sources},
-        )
-        resp.raise_for_status()
-        payload = resp.json()
-        created = payload.get("sources", []) if isinstance(payload, dict) else []
-        return [dict(item) for item in created if isinstance(item, dict)]
+        bare_id = _bare_notebook_id(notebook_id)
+        created: list[dict[str, object]] = []
+        for src in sources:
+            body = _build_notebook_source_payload(src)
+            resp = self._client.post(
+                f"{self._base_url}/notebooks/{bare_id}/sources",
+                headers=self._headers(),
+                json=body,
+            )
+            resp.raise_for_status()
+            item = dict(resp.json())
+            if "source_id" not in item and isinstance(item.get("name"), str):
+                item["source_id"] = str(item["name"]).rsplit("/", 1)[-1]
+            created.append(item)
+        return created
 
     def get_source_status(self, notebook_id: str, source_id: str) -> str:
+        bare_id = _bare_notebook_id(notebook_id)
+        bare_src = str(source_id).strip().rsplit("/", 1)[-1]
         resp = self._client.get(
-            f"{self._base_url}/notebooks/{notebook_id}/sources/{source_id}",
+            f"{self._base_url}/notebooks/{bare_id}/sources/{bare_src}",
             headers=self._headers(),
         )
         resp.raise_for_status()
@@ -140,9 +231,15 @@ class HttpxColabApiAdapter:
         self,
         client: httpx.Client | None = None,
         base_url: str = COLAB_V1BETA_BASE_URL,
+        *,
+        poll_interval_s: float = 1.5,
+        op_timeout_s: float = 90.0,
     ) -> None:
         self._client = client or httpx.Client(timeout=30.0)
         self._base_url = base_url.rstrip("/")
+        self._poll_interval_s = max(0.01, float(poll_interval_s))
+        self._op_timeout_s = max(1.0, float(op_timeout_s))
+        self._runtime_urls: dict[str, str] = {}
 
     @staticmethod
     def _oauth_headers(user_project: str, access_token: str) -> dict[str, str]:
@@ -158,13 +255,47 @@ class HttpxColabApiAdapter:
         user_project: str,
         access_token: str,
     ) -> dict[str, Any]:
+        hdrs = self._oauth_headers(user_project, access_token)
+        req_id = str(uuid.uuid4())
         resp = self._client.post(
             f"{self._base_url}/runtimes",
-            headers=self._oauth_headers(user_project, access_token),
-            json={"acceleratorTier": tier},
+            headers=hdrs,
+            params={"requestId": req_id},
+            json={"runtimeSpec": _tier_to_runtime_spec(tier)},
         )
         resp.raise_for_status()
-        return dict(resp.json())
+        data = dict(resp.json())
+        op_name = str(data.get("name", ""))
+        if "operations/" in op_name and not data.get("done"):
+            deadline = time.monotonic() + self._op_timeout_s
+            while True:
+                op_resp = self._client.get(f"{self._base_url}/{op_name}", headers=hdrs)
+                op_resp.raise_for_status()
+                op_data = op_resp.json()
+                if isinstance(op_data, dict) and op_data.get("done"):
+                    if op_data.get("error"):
+                        raise RuntimeError(f"Colab operation failed: {op_data['error']}")
+                    data = dict(op_data.get("response") or {})
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"Colab runtime creation timed out: {op_name}")
+                time.sleep(self._poll_interval_s)
+
+        if "connectionInfo" in data and isinstance(data["connectionInfo"], dict):
+            raw_name = str(data.get("name", ""))
+            rt_id = raw_name.removeprefix("runtimes/")
+            conn = data["connectionInfo"]
+            proxy_url = str(conn.get("url", "")).rstrip("/")
+            proxy_token = str(conn.get("token", ""))
+            self._runtime_urls[rt_id] = proxy_url
+            return {
+                "runtime_id": rt_id,
+                "proxy_url": proxy_url,
+                "proxy_token": proxy_token,
+                "name": raw_name,
+                "connectionInfo": conn,
+            }
+        return data
 
     def delete_runtime(
         self,
@@ -173,8 +304,10 @@ class HttpxColabApiAdapter:
         user_project: str,
         access_token: str,
     ) -> None:
+        bare_id = str(runtime_id).removeprefix("runtimes/")
+        self._runtime_urls.pop(bare_id, None)
         resp = self._client.delete(
-            f"{self._base_url}/runtimes/{runtime_id}",
+            f"{self._base_url}/runtimes/{bare_id}",
             headers=self._oauth_headers(user_project, access_token),
         )
         if resp.status_code != 404:
@@ -187,13 +320,116 @@ class HttpxColabApiAdapter:
         user_project: str,
         access_token: str,
     ) -> str:
+        bare_id = str(runtime_id).removeprefix("runtimes/")
+        hdrs = self._oauth_headers(user_project, access_token)
+        if bare_id in self._runtime_urls:
+            resp = self._client.get(f"{self._base_url}/runtimes/{bare_id}", headers=hdrs)
+            resp.raise_for_status()
+            data = resp.json()
+            conn = data.get("connectionInfo") if isinstance(data, dict) else None
+            if isinstance(conn, dict) and conn.get("token"):
+                return str(conn["token"])
         resp = self._client.post(
-            f"{self._base_url}/runtimes/{runtime_id}:refreshProxyToken",
-            headers=self._oauth_headers(user_project, access_token),
+            f"{self._base_url}/runtimes/{bare_id}:refreshProxyToken",
+            headers=hdrs,
         )
         resp.raise_for_status()
         data = resp.json()
         return str(data["proxy_token"])
+
+    def _execute_via_jupyter(
+        self,
+        *,
+        proxy_url: str,
+        proxy_token: str,
+        code: str,
+    ) -> dict[str, Any]:
+        from datetime import UTC, datetime
+
+        from websockets.sync.client import connect as ws_connect
+
+        base = proxy_url.rstrip("/")
+        proxy_headers = {"X-Colab-Runtime-Proxy-Token": proxy_token, "Origin": base}
+        validate_zero_oauth(proxy_headers, code)
+        k_resp = self._client.post(
+            f"{base}/api/kernels",
+            headers=proxy_headers,
+            json={"name": "python3"},
+        )
+        k_resp.raise_for_status()
+        kernel_id = str(k_resp.json()["id"])
+
+        sess_id = uuid.uuid4().hex
+        ws_base = base.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
+        ws_url = f"{ws_base}/api/kernels/{kernel_id}/channels?session_id={sess_id}"
+        msg_id = uuid.uuid4().hex
+        req_frame = json.dumps(
+            {
+                "header": {
+                    "msg_id": msg_id,
+                    "session": sess_id,
+                    "username": "pentagem",
+                    "msg_type": "execute_request",
+                    "version": "5.3",
+                    "date": datetime.now(UTC).isoformat(),
+                },
+                "parent_header": {},
+                "metadata": {},
+                "channel": "shell",
+                "buffers": [],
+                "content": {
+                    "code": code,
+                    "silent": False,
+                    "store_history": False,
+                    "user_expressions": {},
+                    "allow_stdin": False,
+                    "stop_on_error": True,
+                },
+            }
+        )
+        outputs: list[str] = []
+        errors: list[str] = []
+        try:
+            with ws_connect(
+                ws_url,
+                additional_headers=proxy_headers,
+                ping_interval=None,
+                open_timeout=20,
+                close_timeout=5,
+            ) as ws:
+                ws.send(req_frame)
+                deadline = time.monotonic() + 60.0
+                while time.monotonic() < deadline:
+                    raw = ws.recv(timeout=max(1.0, deadline - time.monotonic()))
+                    frame = json.loads(raw)
+                    if (frame.get("parent_header") or {}).get("msg_id") != msg_id:
+                        continue
+                    mtype = frame.get("msg_type")
+                    content = frame.get("content") or {}
+                    if mtype == "stream":
+                        outputs.append(str(content.get("text", "")))
+                    elif mtype == "execute_result":
+                        txt = (content.get("data") or {}).get("text/plain")
+                        if txt is not None:
+                            outputs.append(str(txt))
+                    elif mtype == "error":
+                        ename = content.get("ename", "Error")
+                        evalue = content.get("evalue", "")
+                        errors.append(f"{ename}: {evalue}")
+                    elif mtype == "status" and content.get("execution_state") == "idle":
+                        break
+        finally:
+            try:
+                self._client.delete(f"{base}/api/kernels/{kernel_id}", headers=proxy_headers)
+            except Exception:
+                pass
+
+        out_text = "".join(outputs)
+        sha = hashlib.sha256(out_text.encode("utf-8")).hexdigest()
+        res: dict[str, Any] = {"output": out_text, "checkpoint_sha256": sha}
+        if errors:
+            res["error"] = "; ".join(errors)
+        return res
 
     def execute_command(
         self,
@@ -205,11 +441,18 @@ class HttpxColabApiAdapter:
     ) -> dict[str, Any]:
         headers = {"X-Colab-Runtime-Proxy-Token": proxy_token}
         validate_zero_oauth(headers, script_or_notebook)
+        bare_id = str(runtime_id).removeprefix("runtimes/")
+        if bare_id in self._runtime_urls:
+            return self._execute_via_jupyter(
+                proxy_url=self._runtime_urls[bare_id],
+                proxy_token=proxy_token,
+                code=script_or_notebook,
+            )
         body: dict[str, Any] = {"script_or_notebook": script_or_notebook}
         if checkpoint_cas_hash is not None:
             body["checkpoint_cas_hash"] = checkpoint_cas_hash
         resp = self._client.post(
-            f"{self._base_url}/runtimes/{runtime_id}:execute",
+            f"{self._base_url}/runtimes/{bare_id}:execute",
             headers=headers,
             json=body,
         )

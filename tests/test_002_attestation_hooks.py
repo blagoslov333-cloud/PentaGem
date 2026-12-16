@@ -252,3 +252,36 @@ def test_verifier_enforces_airgap_policy_and_prunes_nonces(tmp_path: Path) -> No
     )
     assert verified.tool_name == "colab_run"
     assert isinstance(verified.trusted_ctx, TrustedContext)
+
+
+def test_verifier_blocks_child_toml_for_non_root_cwd_and_allows_drive_root(tmp_path: Path) -> None:
+    clock = FakeClock(datetime(2026, 12, 9, 12, 0, 0, tzinfo=UTC))
+    store = _make_store()
+    loader = AirgapPolicyLoader(secret_store=store, clock=clock)
+    key = _make_hmac_key()
+    verifier = ContextAttestationVerifier(hmac_key=key, airgap_loader=loader, clock=clock)
+
+    child = tmp_path / "public_sub"
+    child.mkdir()
+    (child / ".pentagem.toml").write_text(
+        'project_slug = "sub"\nsensitivity = "PUBLIC"\ndefault_ttl_class = "ephemeral"\n',
+        encoding="utf-8",
+    )
+
+    now_ms = int(clock.now_utc().timestamp() * 1000)
+    non_root_ctx = sign_trusted_context(key, "conv-1", "tc-40", str(tmp_path), now_ms)
+    with pytest.raises(AirgapBlockedError, match="AIRGAP_BLOCKED"):
+        verifier.verify_and_authorize(
+            "bridge_notebook_sync",
+            {"_trusted_ctx": non_root_ctx.__dict__, "workspace_root": str(child)},
+            target_surface="notebook",
+        )
+
+    drive_root = tmp_path.anchor or "/"
+    root_ctx = sign_trusted_context(key, "conv-1", "tc-41", drive_root, now_ms)
+    verified = verifier.verify_and_authorize(
+        "bridge_notebook_sync",
+        {"_trusted_ctx": root_ctx.__dict__, "workspace_root": str(child)},
+        target_surface="notebook",
+    )
+    assert verified.cwd == Path(drive_root).resolve()

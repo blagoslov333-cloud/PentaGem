@@ -163,15 +163,21 @@ class ContextAttestationVerifier:
         self._record_nonce(tool_call_id, now_ms)
 
         attested_cwd = Path(cwd_raw).resolve()
+        policy_root = attested_cwd
         if "workspace_root" in args and args["workspace_root"] is not None:
             requested_root = Path(str(args["workspace_root"])).resolve()
             if requested_root != attested_cwd and attested_cwd not in requested_root.parents:
                 raise AttestationError(
                     "ATTESTATION_FAILED: workspace_root outside attested cwd"
                 )
+            if (
+                attested_cwd == attested_cwd.parent
+                and (requested_root / ".pentagem.toml").is_file()
+            ):
+                policy_root = requested_root
 
         if target_surface is not None:
-            policy = self._airgap_loader.load(attested_cwd)
+            policy = self._airgap_loader.load(policy_root)
             decision = self._airgap_loader.is_surface_allowed(policy, target_surface, target_id)
             if not decision.allowed:
                 raise AirgapBlockedError(f"AIRGAP_BLOCKED: {decision.reason}")

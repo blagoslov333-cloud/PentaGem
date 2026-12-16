@@ -642,3 +642,106 @@ def test_live_windows_cdp_named_pipe_roundtrip() -> None:
     srv_thread.join(timeout=5.0)
     assert not srv_thread.is_alive()
     assert server_rc == [0]
+
+
+def test_cdp_client_auto_starts_recovery_on_eof_and_studio_dialog_progression() -> None:
+    from pentagem.adapters_cdp import CdpError
+
+    # 1. Win32CdpPipeClient(auto_start=True) spawns supervisor once on winerror=2
+    spawned: list[str] = []
+    attempts = 0
+
+    class _MockPipeStream:
+        def __init__(self) -> None:
+            self._buf = ""
+
+        def write(self, data: str) -> int:
+            req = json.loads(data)
+            self._buf = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"alive": True}})
+            return len(data)
+
+        def flush(self) -> None:
+            pass
+
+        def readline(self) -> str:
+            out, self._buf = self._buf, ""
+            return out + "\n"
+
+        def close(self) -> None:
+            pass
+
+    def _flaky_opener(pipe_name: str, **_kwargs: object) -> _MockPipeStream:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError(f"Failed to connect to {pipe_name} (winerror=2)")
+        return _MockPipeStream()
+
+    auto_cli = Win32CdpPipeClient(
+        pipe_name=r"\\.\pipe\pentagem_cdp_auto_test",
+        auto_start=True,
+        opener=_flaky_opener,
+        daemon_spawner=lambda name: spawned.append(name) or 4242,
+    )
+    assert auto_cli.call("health", {}) == {"alive": True}
+    assert spawned == [r"\\.\pipe\pentagem_cdp_auto_test"]
+    assert attempts == 2
+
+    # 2. CdpSupervisorRpcDispatcher recovers from CdpError (EOF) by relaunching Chrome once
+    class _EofFirstTransport:
+        def __init__(self) -> None:
+            self.connected = True
+            self.tab_calls = 0
+
+        def is_connected(self) -> bool:
+            return self.connected
+
+        def reconnect(self) -> None:
+            raise CdpError("FD 3/4 pipe dead")
+
+        def close(self) -> None:
+            self.connected = False
+
+        def send_command(self, method: str, params: Mapping[str, Any]) -> dict[str, Any]:
+            _ = params
+            if method == "Target.createTarget":
+                self.tab_calls += 1
+                if self.tab_calls == 1:
+                    self.connected = False
+                    raise CdpError("CDP pipe closed (EOF)")
+                self.connected = True
+                return {"targetId": "tab-recovered"}
+            return {"ok": True}
+
+    proc2 = _FakeProcessPort()
+    eof_transport = _EofFirstTransport()
+    sup2 = CdpSupervisor(chrome_executable="chrome.exe", process_port=proc2, cdp_port=eof_transport)
+    disp2 = CdpSupervisorRpcDispatcher(supervisor=sup2, process_port=proc2, cdp_port=eof_transport)
+    rec = disp2.handle_request({"id": 9, "method": "open_background_tab", "params": {"url": "x"}})
+    assert rec["result"]["targetId"] == "tab-recovered"
+    assert len(proc2.launches) == 2
+
+    # 3. CdpNotebookStudioAdapter progresses through dialog -> artifact open -> extraction
+    studio_step = {"n": 0}
+
+    def _studio_flow(expr: str, _p: Any, _s: Any) -> Any:
+        if "match.click()" in expr:
+            return {"clicked": True}
+        if "pgFmtClicked" in expr:
+            studio_step["n"] += 1
+            return {"action": "clicked_generate" if studio_step["n"] == 1 else "opened_artifact"}
+        if "data-app-data" in expr:
+            if studio_step["n"] >= 2:
+                return {"tier": "same_origin_dom", "text": "Briefing report ready", "ext": "md"}
+            return None
+        if "querySelectorAll(sel).length" in expr:
+            return 0
+        return {"ready": True}
+
+    studio_out = CdpNotebookStudioAdapter(
+        _FakeCdpRpcClient(_studio_flow),
+        poll_interval_s=0.001,
+        timeout_s=1.0,
+    ).generate_and_extract("nb-9", "reports", None)
+    assert studio_out is not None
+    assert studio_out["content"] == b"Briefing report ready"

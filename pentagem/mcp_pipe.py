@@ -7,7 +7,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -379,7 +379,7 @@ def build_default_mcp_server(
         if state["cdp_client"] is not None:
             return state["cdp_client"]
         if (root / "chrome-profile").is_dir():
-            cli = Win32CdpPipeClient(pipe_name=cdp_pipe_name, max_attempts=2)
+            cli = Win32CdpPipeClient(pipe_name=cdp_pipe_name, max_attempts=2, auto_start=True)
             state["cdp_client"] = cli
             return cli
         return None
@@ -410,6 +410,7 @@ def build_default_mcp_server(
             cdp_port=chat_port,
             asset_cache=cache,
             attestation=None,
+            poll_interval_s=1.0 if http_client is None else 0.0,
         )
         state["notebook"] = svc
         return svc
@@ -1191,9 +1192,13 @@ def _wait_for_pipe_ready(pipe_name: str, timeout_ms: int = 2000) -> bool:
     return False
 
 
-def spawn_detached_mcp_daemon(pipe_name: str = PIPE_NAME) -> int:
-    """Spawn a detached background pentagemd daemon if none is listening on pipe_name."""
-    cmd = [sys.executable, "-m", "pentagem.cli", "daemon", "start", "--pipe-name", pipe_name]
+def _spawn_detached_pipe_daemon(
+    pipe_name: str,
+    subcommand: Sequence[str],
+    mutex_name: str,
+) -> int:
+    """Spawn a detached Win32 background pipe daemon serialized under a named mutex."""
+    cmd = [sys.executable, "-m", "pentagem.cli", *subcommand, "--pipe-name", pipe_name]
     popen_kwargs: dict[str, Any] = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
@@ -1217,7 +1222,7 @@ def spawn_detached_mcp_daemon(pipe_name: str = PIPE_NAME) -> int:
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
 
-    mutex = kernel32.CreateMutexW(None, False, "Local\\pentagem_mcp_spawn_lock")
+    mutex = kernel32.CreateMutexW(None, False, mutex_name)
     if mutex:
         kernel32.WaitForSingleObject(mutex, 5000)
     try:
@@ -1234,6 +1239,15 @@ def spawn_detached_mcp_daemon(pipe_name: str = PIPE_NAME) -> int:
         if mutex:
             kernel32.ReleaseMutex(mutex)
             kernel32.CloseHandle(mutex)
+
+
+def spawn_detached_mcp_daemon(pipe_name: str = PIPE_NAME) -> int:
+    """Spawn a detached background pentagemd daemon if none is listening on pipe_name."""
+    return _spawn_detached_pipe_daemon(
+        pipe_name,
+        ("daemon", "start"),
+        "Local\\pentagem_mcp_spawn_lock",
+    )
 
 
 def connect_or_start_mcp_pipe(

@@ -11,6 +11,7 @@ import sys
 import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -319,10 +320,13 @@ def test_mcp_proxy_skips_readline_on_notifications_and_stays_under_70_lines() ->
     assert json.loads(stdout.getvalue().strip()) == {"jsonrpc": "2.0", "id": 7, "result": {}}
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="Windows Named Pipe loopback is Win32-only")
 def test_win32_named_pipe_concurrent_clients_sddl_and_large_payload() -> None:
     pipe_name = rf"\\.\pipe\pentagem_mcp_test_{os.getpid()}"
     server = McpPipeServer()
+    if sys.platform != "win32":
+        with pytest.raises(RuntimeError, match="Windows"):
+            serve_mcp_pipe(pipe_name=pipe_name, max_instances=8, server=server, max_sessions=1)
+        return
     server_rc: list[int] = []
 
     def _run_srv() -> None:
@@ -380,24 +384,49 @@ def test_win32_named_pipe_concurrent_clients_sddl_and_large_payload() -> None:
 
 def test_phase_b1_lazy_notebook_rest_adapter_and_mcp_dispatch(tmp_path: Path) -> None:
     seen_headers: list[tuple[str, str, dict[str, str]]] = []
+    seen_bodies: list[tuple[str, str, Any]] = []
 
     def _handler(request: httpx.Request) -> httpx.Response:
         seen_headers.append((request.method, str(request.url), dict(request.headers)))
+        body_obj = json.loads(request.content.decode("utf-8")) if request.content else None
+        seen_bodies.append((request.method, str(request.url), body_obj))
         url = str(request.url)
         if request.method == "POST" and url.endswith("/notebooks"):
-            return httpx.Response(200, json={"notebook_id": "nb-42", "title": "Spec NB"})
+            return httpx.Response(
+                200,
+                json={"name": "notebooks/nb-42", "displayName": body_obj["displayName"]},
+            )
         if request.method == "GET" and url.endswith("/notebooks?pageSize=10"):
-            return httpx.Response(200, json={"notebooks": [{"notebook_id": "nb-42"}]})
+            return httpx.Response(
+                200,
+                json={"notebooks": [{"name": "notebooks/nb-42", "displayName": "Spec NB"}]},
+            )
         if request.method == "GET" and url.endswith("/notebooks/missing"):
             return httpx.Response(404, json={"error": "not found"})
         if request.method == "GET" and url.endswith("/notebooks/nb-42"):
-            return httpx.Response(200, json={"notebook_id": "nb-42", "title": "Spec NB"})
-        if request.method == "PATCH":
-            return httpx.Response(200, json={"notebook_id": "nb-42", "title": "Renamed"})
-        if request.method == "POST" and url.endswith("/sources:batchCreate"):
-            return httpx.Response(200, json={"sources": [{"source_id": "s1", "state": "ACTIVE"}]})
+            return httpx.Response(
+                200,
+                json={"name": "notebooks/nb-42", "displayName": "Spec NB"},
+            )
+        if request.method == "GET" and url.endswith("/notebooks/nb-42/sources"):
+            return httpx.Response(
+                200,
+                json={"sources": [{"name": "notebooks/nb-42/sources/s1", "state": "ACTIVE"}]},
+            )
+        if request.method == "PATCH" and "/notebooks/nb-42" in url:
+            return httpx.Response(
+                200,
+                json={"name": "notebooks/nb-42", "displayName": body_obj["displayName"]},
+            )
+        if request.method == "POST" and url.endswith("/notebooks/nb-42/sources"):
+            return httpx.Response(
+                200,
+                json={"name": "notebooks/nb-42/sources/s1", "state": "ACTIVE"},
+            )
         if request.method == "GET" and url.endswith("/sources/s1"):
             return httpx.Response(200, json={"state": "STATE_ACTIVE"})
+        if request.method == "DELETE" and url.endswith("/notebooks/nb-501"):
+            return httpx.Response(501, json={"error": "unimplemented"})
         if request.method == "DELETE":
             return httpx.Response(200, json={})
         return httpx.Response(400, json={"unexpected": url})
@@ -434,6 +463,7 @@ def test_phase_b1_lazy_notebook_rest_adapter_and_mcp_dispatch(tmp_path: Path) ->
     assert body["status"] == "ok"
     assert body["metadata"]["notebook_id"] == "nb-42"
     assert body["zero_paid_api_cost"] is True
+    assert seen_bodies[0][2] == {"displayName": "Spec NB"}
     assert seen_headers[0][2]["authorization"] == "Bearer ya29.live-test-access"
     assert seen_headers[0][2]["x-goog-user-project"] == "proj-nb"
 
@@ -446,27 +476,59 @@ def test_phase_b1_lazy_notebook_rest_adapter_and_mcp_dispatch(tmp_path: Path) ->
     assert lazy is not None
     adapter = HttpxNotebookRestAdapter(lazy[0], client=client)
     assert adapter.get_notebook("missing") is None
-    assert adapter.get_notebook("nb-42")["title"] == "Spec NB"
-    assert adapter.list_notebooks(page_size=10) == [{"notebook_id": "nb-42"}]
+    nb_got = adapter.get_notebook("notebooks/nb-42")
+    assert nb_got is not None and nb_got["title"] == "Spec NB"
+    assert nb_got["sources"][0]["source_id"] == "s1"
+    listed = adapter.list_notebooks(page_size=10)
+    assert listed[0]["notebook_id"] == "nb-42"
+    assert listed[0]["title"] == "Spec NB"
     assert adapter.update_notebook("nb-42", "Renamed")["title"] == "Renamed"
-    assert adapter.add_sources("nb-42", [{"type": "inline"}])[0]["state"] == "ACTIVE"
-    assert adapter.get_source_status("nb-42", "s1") == "STATE_ACTIVE"
+    added = adapter.add_sources("nb-42", [{"type": "inline", "title": "a.md", "body": "hi"}])
+    assert added[0]["state"] == "ACTIVE" and added[0]["source_id"] == "s1"
+    assert adapter.get_source_status("nb-42", "notebooks/nb-42/sources/s1") == "STATE_ACTIVE"
+    assert adapter.delete_notebook("nb-501") is False
     assert adapter.delete_notebook("nb-42") is True
 
 
 def test_phase_b1_colab_rest_zero_oauth_and_conditional_orphan_reap(tmp_path: Path) -> None:
     requests_log: list[tuple[str, str, dict[str, str]]] = []
+    colab_bodies: list[tuple[str, str, Any]] = []
 
     def _colab_handler(request: httpx.Request) -> httpx.Response:
         requests_log.append((request.method, str(request.url), dict(request.headers)))
+        body_obj = (
+            json.loads(request.content.decode("utf-8"))
+            if request.content and request.content.lstrip().startswith(b"{")
+            else None
+        )
+        colab_bodies.append((request.method, str(request.url), body_obj))
         url = str(request.url)
-        if request.method == "POST" and url.endswith("/runtimes"):
+        if request.method == "POST" and "/v1beta/runtimes" in url and ":execute" not in url:
+            return httpx.Response(200, json={"name": "operations/op-1", "done": False})
+        if request.method == "GET" and url.endswith("/operations/op-1"):
             return httpx.Response(
                 200,
                 json={
-                    "runtime_id": "rt-99",
-                    "proxy_url": "https://proxy.example.invalid",
-                    "proxy_token": "ptok-1",
+                    "name": "operations/op-1",
+                    "done": True,
+                    "response": {
+                        "name": "runtimes/rt-99",
+                        "connectionInfo": {
+                            "url": "https://proxy.example.invalid",
+                            "token": "ptok-1",
+                        },
+                    },
+                },
+            )
+        if request.method == "GET" and url.endswith("/v1beta/runtimes/rt-99"):
+            return httpx.Response(
+                200,
+                json={
+                    "name": "runtimes/rt-99",
+                    "connectionInfo": {
+                        "url": "https://proxy.example.invalid",
+                        "token": "ptok-refreshed",
+                    },
                 },
             )
         if request.method == "POST" and url.endswith(":refreshProxyToken"):
@@ -532,8 +594,22 @@ def test_phase_b1_colab_rest_zero_oauth_and_conditional_orphan_reap(tmp_path: Pa
         for m, u, h in requests_log
     )
 
-    # 3. Direct zero-OAuth enforcement on HttpxColabApiAdapter & HttpxColabProxyStreamAdapter
-    api = HttpxColabApiAdapter(client=client)
+    # 3. Real runtimeSpec LRO + refresh via GET + zero-OAuth execute/stream enforcement
+    api = HttpxColabApiAdapter(client=client, poll_interval_s=0.01)
+    rt = api.create_runtime(tier="CPU", user_project="proj-colab", access_token="ya29.tok")
+    assert rt["runtime_id"] == "rt-99"
+    assert rt["proxy_url"] == "https://proxy.example.invalid"
+    assert colab_bodies[-2][2] == {
+        "runtimeSpec": {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"}
+    }
+    assert (
+        api.refresh_proxy_token(
+            runtime_id="rt-99", user_project="proj-colab", access_token="ya29.tok"
+        )
+        == "ptok-refreshed"
+    )
+    api.delete_runtime(runtime_id="rt-99", user_project="proj-colab", access_token="ya29.tok")
+
     res = api.execute_command(runtime_id="rt-99", script_or_notebook="print(1)", proxy_token="pt-1")
     assert res["output"] == "ok"
     exec_hdrs = requests_log[-1][2]

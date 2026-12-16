@@ -230,14 +230,14 @@ class CdpSupervisor:
 
     def ensure_browser(self) -> SupervisorHealth:
         """Ensure minimized zero-TCP Chrome is running and return health."""
+        args = [
+            "--remote-debugging-pipe",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-timer-throttling",
+        ]
         if self._pid is None or not self._process_port.is_alive(self._pid):
             reserved2 = build_ucrt_reserved2(*self._pipe_handles)
-            args = [
-                "--remote-debugging-pipe",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-background-timer-throttling",
-            ]
             self._pid = self._process_port.launch_chrome(
                 executable=self._chrome_executable,
                 args=args,
@@ -246,7 +246,18 @@ class CdpSupervisor:
                 lp_reserved2=reserved2,
             )
         elif not self._cdp_port.is_connected():
-            self._cdp_port.reconnect()
+            try:
+                self._cdp_port.reconnect()
+            except Exception:
+                reserved2 = build_ucrt_reserved2(*self._pipe_handles)
+                self._tabs.clear()
+                self._pid = self._process_port.launch_chrome(
+                    executable=self._chrome_executable,
+                    args=args,
+                    startup_flags=STARTF_USESHOWWINDOW,
+                    show_window=SW_SHOWMINNOACTIVE,
+                    lp_reserved2=reserved2,
+                )
 
         return SupervisorHealth(
             pid=self._pid,

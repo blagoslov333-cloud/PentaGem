@@ -493,6 +493,13 @@ class Win32CdpProcessAdapter:
         from ctypes import wintypes
 
         self._profile_dir.mkdir(parents=True, exist_ok=True)
+        for lock_name in ("SingletonLock", "SingletonCookie", "SingletonSocket"):
+            lock_path = self._profile_dir / lock_name
+            if lock_path.exists() or lock_path.is_symlink():
+                try:
+                    lock_path.unlink()
+                except OSError:
+                    pass
         kernel32 = ctypes.windll.kernel32
         sa_cls, si_cls, pi_cls = _configure_process_win32_apis(kernel32)
 
@@ -730,7 +737,15 @@ class CdpSupervisorRpcDispatcher:
 
         if method == "open_background_tab":
             url = str(params.get("url") or "about:blank")
-            target_id = self._supervisor.open_background_tab(url)
+            try:
+                target_id = self._supervisor.open_background_tab(url)
+            except CdpError:
+                close_fn = getattr(self._cdp_port, "close", None)
+                if callable(close_fn):
+                    close_fn()
+                self._supervisor._pid = None
+                self._supervisor._tabs.clear()
+                target_id = self._supervisor.open_background_tab(url)
             return {
                 "targetId": target_id,
                 "pid": self._supervisor._pid,
@@ -767,6 +782,17 @@ class CdpSupervisorRpcDispatcher:
         raise ValueError(f"Unknown CDP supervisor method: {method!r}")
 
 
+def spawn_detached_cdp_supervisor(pipe_name: str = CDP_PIPE_NAME) -> int:
+    """Spawn a detached background pentagem-cdp-supervisor on pipe_name."""
+    from pentagem.mcp_pipe import _spawn_detached_pipe_daemon
+
+    return _spawn_detached_pipe_daemon(
+        pipe_name,
+        ("cdp", "start"),
+        "Local\\pentagem_cdp_spawn_lock",
+    )
+
+
 class Win32CdpPipeClient:
     """Persistent client for \\\\.\\pipe\\pentagem_cdp with automatic reconnect."""
 
@@ -777,11 +803,17 @@ class Win32CdpPipeClient:
         max_attempts: int = 8,
         initial_backoff_ms: int = 50,
         max_backoff_ms: int = 1000,
+        auto_start: bool = False,
+        opener: Callable[..., Any] | None = None,
+        daemon_spawner: Callable[[str], int] | None = None,
     ) -> None:
         self._pipe_name = pipe_name
         self._max_attempts = max_attempts
         self._initial_backoff_ms = initial_backoff_ms
         self._max_backoff_ms = max_backoff_ms
+        self._auto_start = auto_start
+        self._opener = opener
+        self._daemon_spawner = daemon_spawner
         self._lock = threading.Lock()
         self._stream: Any | None = None
         self._next_id = 1
@@ -789,10 +821,14 @@ class Win32CdpPipeClient:
     def _connect_locked(self) -> Any:
         if self._stream is not None:
             return self._stream
-        from pentagem.mcp_pipe import open_windows_named_pipe
+        open_fn = self._opener
+        if open_fn is None:
+            from pentagem.mcp_pipe import open_windows_named_pipe
+
+            open_fn = open_windows_named_pipe
 
         try:
-            self._stream = open_windows_named_pipe(
+            self._stream = open_fn(
                 self._pipe_name,
                 max_attempts=self._max_attempts,
                 initial_backoff_ms=self._initial_backoff_ms,
@@ -800,6 +836,22 @@ class Win32CdpPipeClient:
             )
             return self._stream
         except (OSError, RuntimeError) as exc:
+            is_missing_pipe = isinstance(exc, OSError) and (
+                getattr(exc, "winerror", None) == 2 or "winerror=2" in str(exc)
+            )
+            if self._auto_start and is_missing_pipe:
+                try:
+                    spawner = self._daemon_spawner or spawn_detached_cdp_supervisor
+                    spawner(self._pipe_name)
+                    self._stream = open_fn(
+                        self._pipe_name,
+                        max_attempts=15,
+                        initial_backoff_ms=100,
+                        max_backoff_ms=500,
+                    )
+                    return self._stream
+                except (OSError, RuntimeError) as retry_exc:
+                    exc = retry_exc
             raise CdpSupervisorUnavailableError(
                 f"Cannot connect to CDP supervisor pipe {self._pipe_name}: {exc}"
             ) from exc
@@ -996,26 +1048,44 @@ class CdpNotebookChatAdapter:
                     raise CdpCommandError("Notebook chat input did not become ready in time")
                 time.sleep(self._poll_interval_s)
 
-            submit_js = f"""(() => {{
+            submit_js = f"""(async () => {{
                 const tb = document.querySelector({json.dumps(tb_sel)});
                 if (!tb) return {{ sent: false }};
                 const qText = {json.dumps(question)};
                 tb.focus();
-                const proto = window.HTMLTextAreaElement.prototype;
-                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-                if (setter) setter.call(tb, qText);
-                else tb.value = qText;
+                let inserted = false;
+                try {{
+                    tb.select();
+                    inserted = Boolean(document.execCommand('insertText', false, qText));
+                }} catch (_e) {{
+                    inserted = false;
+                }}
+                if (!inserted || !String(tb.value || '').trim()) {{
+                    const proto = window.HTMLTextAreaElement.prototype;
+                    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+                    if (setter) setter.call(tb, qText);
+                    else tb.value = qText;
+                }}
                 tb.dispatchEvent(new Event('input', {{ bubbles: true }}));
                 tb.dispatchEvent(new Event('change', {{ bubbles: true }}));
                 const btnSel = 'chat-panel button[type="submit"], chat-panel button, button';
-                const btns = Array.from(document.querySelectorAll(btnSel));
-                const sendBtn = btns.find((b) => {{
-                    const lbl = (b.getAttribute('aria-label') || '') + ' ' + (b.innerText || '');
-                    return !b.disabled && /submit|send/i.test(lbl);
-                }});
-                if (!sendBtn) return {{ sent: false }};
-                sendBtn.click();
-                return {{ sent: true }};
+                for (let i = 0; i < 20; i++) {{
+                    const btns = Array.from(document.querySelectorAll(btnSel));
+                    const sendBtn = btns.find((b) => {{
+                        const al = b.getAttribute('aria-label') || '';
+                        const lbl = al + ' ' + (b.innerText || '');
+                        return !b.disabled && /submit|send/i.test(lbl);
+                    }});
+                    if (sendBtn) {{
+                        sendBtn.click();
+                        return {{ sent: true }};
+                    }}
+                    await new Promise((r) => setTimeout(r, 150));
+                }}
+                tb.dispatchEvent(
+                    new KeyboardEvent('keydown', {{ key: 'Enter', bubbles: true }})
+                );
+                return {{ sent: true, fallback: 'enter' }};
             }})()"""
             sent = _eval_cdp_js(self._rpc, session_id, submit_js)
             if not isinstance(sent, dict) or not sent.get("sent"):
@@ -1023,18 +1093,31 @@ class CdpNotebookChatAdapter:
 
             base_count = int(baseline.get("msgCount", 0))
             base_last = str(baseline.get("lastMsg") or "")
+            last_seen = ""
+            stable_hits = 0
             while True:
                 state = _eval_cdp_js(self._rpc, session_id, ready_js)
                 if isinstance(state, dict):
                     count = int(state.get("msgCount", 0))
-                    last_msg = str(state.get("lastMsg") or "")
+                    last_msg = str(state.get("lastMsg") or "").strip()
                     stop_visible = bool(state.get("stopVisible", False))
                     changed = count > base_count or last_msg != base_last
-                    if last_msg and not stop_visible and changed:
-                        return {
-                            "answer": last_msg,
-                            "citations": list(state.get("citations") or []),
-                        }
+                    is_placeholder = (
+                        not last_msg
+                        or last_msg.lower().startswith("reading your sources")
+                        or last_msg.lower() == "thinking..."
+                    )
+                    if not stop_visible and changed and not is_placeholder:
+                        if last_msg == last_seen:
+                            stable_hits += 1
+                        else:
+                            last_seen = last_msg
+                            stable_hits = 1
+                        if stable_hits >= 2:
+                            return {
+                                "answer": last_msg,
+                                "citations": list(state.get("citations") or []),
+                            }
                 if time.monotonic() >= deadline:
                     raise CdpCommandError("NotebookLM chat response timed out")
                 time.sleep(self._poll_interval_s)
@@ -1121,7 +1204,63 @@ class CdpNotebookStudioAdapter:
             return null;
         }})()"""
 
-        _ = custom_prompt
+        item_count_js = """(() => {
+            const sel = (
+                'studio-panel artifact-library artifact-library-item, '
+                + 'artifact-library-item'
+            );
+            return document.querySelectorAll(sel).length;
+        })()"""
+        want_fmt = "create your own" if custom_prompt else "briefing doc"
+        advance_js_tpl = """((baseCount, wantFmt) => {
+            const dlg = document.querySelector('mat-dialog-container[role="dialog"]');
+            if (dlg) {
+                const btns = Array.from(dlg.querySelectorAll('button'));
+                const genBtn = btns.find((b) => {
+                    const t = (
+                        b.innerText || b.textContent || b.getAttribute('aria-label') || ''
+                    ).trim().toLowerCase();
+                    return !b.disabled && (
+                        t.includes('generate now')
+                        || (t === 'generate' && !t.includes('later'))
+                    );
+                });
+                if (genBtn) {
+                    genBtn.click();
+                    return { action: 'clicked_generate' };
+                }
+                const cards = Array.from(dlg.querySelectorAll(
+                    '[data-testid*="format" i], .report-format-card, mat-card'
+                ));
+                const fmt = cards.find((c) => (
+                    (c.innerText || c.textContent || '').toLowerCase().includes(wantFmt)
+                )) || cards[0];
+                if (fmt && !fmt.dataset.pgFmtClicked) {
+                    fmt.dataset.pgFmtClicked = '1';
+                    (fmt.querySelector('button') || fmt).click();
+                    return { action: 'clicked_format' };
+                }
+                return { action: 'dialog_waiting' };
+            }
+            const items = Array.from(document.querySelectorAll(
+                'studio-panel artifact-library artifact-library-item, artifact-library-item'
+            ));
+            const candidates = items.length > baseCount ? items.slice(baseCount) : [];
+            for (const item of candidates) {
+                const inner = item.querySelector('div[data-testid="artifact-item"]') || item;
+                const gen = (inner.getAttribute('data-generating') || '').toLowerCase() === 'true';
+                if (gen) continue;
+                const openBtn = item.querySelector(
+                    'button[data-testid="artifact-open-button"], button'
+                ) || inner;
+                if (openBtn && !openBtn.disabled && !item.dataset.pgOpened) {
+                    item.dataset.pgOpened = '1';
+                    openBtn.click();
+                    return { action: 'opened_artifact' };
+                }
+            }
+            return { action: 'idle' };
+        })"""
         with _background_cdp_tab(self._rpc, url) as (_tid, session_id):
             deadline = time.monotonic() + self._timeout_s
             while True:
@@ -1132,10 +1271,13 @@ class CdpNotebookStudioAdapter:
                     return None
                 time.sleep(self._poll_interval_s)
 
+            raw_count = _eval_cdp_js(self._rpc, session_id, item_count_js)
+            base_count = int(raw_count) if isinstance(raw_count, int) else 0
             clicked = _eval_cdp_js(self._rpc, session_id, trigger_js)
             if not isinstance(clicked, dict) or not clicked.get("clicked"):
                 return None
 
+            advance_js = f"{advance_js_tpl}({base_count}, {json.dumps(want_fmt)})"
             while True:
                 extracted = _eval_cdp_js(self._rpc, session_id, dom_extract_js)
                 if isinstance(extracted, dict) and str(extracted.get("text") or "").strip():
@@ -1144,6 +1286,7 @@ class CdpNotebookStudioAdapter:
                         "ext": str(extracted.get("ext") or default_ext),
                         "tier": str(extracted.get("tier") or "same_origin_dom"),
                     }
+                _eval_cdp_js(self._rpc, session_id, advance_js)
                 if time.monotonic() >= deadline:
                     return None
                 time.sleep(self._poll_interval_s)
@@ -1176,21 +1319,47 @@ class CdpGeminiAppAdapter:
             const box = document.querySelector({json.dumps(box_sel)});
             const tierBtn = document.querySelector('button[data-test-id="bard-mode-menu-button"]');
             const badge = tierBtn ? (tierBtn.innerText || tierBtn.textContent || '').trim() : 'Pro';
-            return {{ ready: Boolean(box), modelBadge: badge }};
+            return {{
+                ready: Boolean(box),
+                modelBadge: badge,
+            }};
         }})()"""
 
-        submit_js = f"""(() => {{
+        submit_js = f"""(async () => {{
             const box = document.querySelector({json.dumps(box_sel)});
             if (!box) return {{ sent: false }};
+            const qText = {json.dumps(prompt)};
             box.focus();
-            box.textContent = {json.dumps(prompt)};
+            let inserted = false;
+            try {{
+                document.execCommand('selectAll', false, null);
+                inserted = Boolean(document.execCommand('insertText', false, qText));
+            }} catch (_e) {{
+                inserted = false;
+            }}
+            if (!inserted || !(box.innerText || box.textContent || '').trim()) {{
+                box.textContent = qText;
+            }}
             box.dispatchEvent(new Event('input', {{ bubbles: true }}));
-            const sendBtn = document.querySelector(
-                'button[aria-label*="Send" i], button[mattooltip*="Send" i]'
+            const sendSel = (
+                'button[aria-label*="Send" i], '
+                + 'button[mattooltip*="Send" i], '
+                + 'button.send-button'
             );
-            if (!sendBtn || sendBtn.disabled) return {{ sent: false }};
-            sendBtn.click();
-            return {{ sent: true, tool: {json.dumps(tool_cfg[1])} }};
+            for (let i = 0; i < 20; i++) {{
+                const sendBtn = Array.from(document.querySelectorAll(sendSel)).find(
+                    (b) => !b.disabled && b.getAttribute('aria-disabled') !== 'true'
+                );
+                if (sendBtn) {{
+                    sendBtn.click();
+                    return {{ sent: true, tool: {json.dumps(tool_cfg[1])} }};
+                }}
+                await new Promise((r) => setTimeout(r, 150));
+            }}
+            box.dispatchEvent(
+                new KeyboardEvent('keydown', {{ key: 'Enter', bubbles: true }})
+            );
+            return {{ sent: true, tool: {json.dumps(tool_cfg[1])}, fallback: 'enter' }};
         }})()"""
 
         poll_js = """(() => {
@@ -1203,7 +1372,12 @@ class CdpGeminiAppAdapter:
             const resps = Array.from(document.querySelectorAll('model-response'));
             const last = resps.length ? resps[resps.length - 1] : null;
             const text = last ? (last.innerText || last.textContent || '').trim() : '';
-            return { done: Boolean(text && !stopVisible), text, modelBadge: badge };
+            return {
+                done: Boolean(text && !stopVisible),
+                text,
+                modelBadge: badge,
+                respCount: resps.length,
+            };
         })()"""
 
         with _background_cdp_tab(self._rpc, "https://gemini.google.com/u/0/app") as (_tid, sid):
@@ -1225,19 +1399,27 @@ class CdpGeminiAppAdapter:
             if not isinstance(sent, dict) or not sent.get("sent"):
                 raise CdpCommandError(f"Failed submitting Gemini App prompt: {sent!r}")
 
+            last_seen = ""
+            stable_hits = 0
             while True:
                 polled = _eval_cdp_js(self._rpc, sid, poll_js)
                 if isinstance(polled, dict):
                     badge = str(polled.get("modelBadge") or badge).strip()
                     if "flash" in badge.lower():
                         return {"model_badge": badge, "content": b"", "ext": "md"}
-                    if polled.get("done"):
-                        text = str(polled.get("text") or "")
-                        return {
-                            "model_badge": badge,
-                            "content": text.encode("utf-8"),
-                            "ext": "md",
-                        }
+                    text = str(polled.get("text") or "").strip()
+                    if polled.get("done") and text:
+                        if text == last_seen:
+                            stable_hits += 1
+                        else:
+                            last_seen = text
+                            stable_hits = 1
+                        if stable_hits >= 2:
+                            return {
+                                "model_badge": badge,
+                                "content": text.encode("utf-8"),
+                                "ext": "md",
+                            }
                 if time.monotonic() >= deadline:
                     raise CdpCommandError("Gemini App response timed out")
                 time.sleep(self._poll_interval_s)

@@ -148,10 +148,22 @@ class CutoverManager:
             )
 
         if mode == "apply":
-            if dest_dir.exists():
-                shutil.rmtree(dest_dir)
-            dest_dir.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copytree(self._plugin_source, dest_dir)
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(self._plugin_source, dest_dir, dirs_exist_ok=True)
+            src_rels = {
+                p.relative_to(self._plugin_source).as_posix()
+                for p in self._plugin_source.rglob("*")
+                if p.is_file()
+            }
+            for existing in sorted(dest_dir.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+                if existing.is_file() or existing.is_symlink():
+                    if existing.relative_to(dest_dir).as_posix() not in src_rels:
+                        existing.unlink()
+                elif existing.is_dir():
+                    try:
+                        existing.rmdir()
+                    except OSError:
+                        pass
             return CutoverResult(
                 mode="apply",
                 dry_run=False,

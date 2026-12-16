@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -9,7 +10,7 @@ from pentagem.asset_cache import AssetCacheService
 from pentagem.attestation import ContextAttestationVerifier
 from pentagem.envelopes import BridgeResultEnvelope
 
-ACTIVE_SOURCE_STATES = frozenset({"ACTIVE", "STATE_ACTIVE"})
+ACTIVE_SOURCE_STATES = frozenset({"ACTIVE", "STATE_ACTIVE", "INDEXED", "READY"})
 MAX_CONTEXT_PACK_WORDS = 400_000
 
 
@@ -43,12 +44,14 @@ class NotebookSyncService:
         asset_cache: AssetCacheService | None = None,
         attestation: ContextAttestationVerifier | None = None,
         max_poll_attempts: int = 32,
+        poll_interval_s: float = 0.0,
     ) -> None:
         self._rest = rest_port
         self._cdp = cdp_port
         self._cache = asset_cache
         self._attestation = attestation
         self._max_poll_attempts = max_poll_attempts
+        self._poll_interval_s = max(0.0, float(poll_interval_s))
 
     def _envelope(
         self,
@@ -86,6 +89,8 @@ class NotebookSyncService:
             state = str(src.get("state", "ACTIVE"))
             attempts = 0
             while state not in ACTIVE_SOURCE_STATES and attempts < self._max_poll_attempts:
+                if attempts > 0 and self._poll_interval_s > 0:
+                    time.sleep(self._poll_interval_s)
                 state = self._rest.get_source_status(notebook_id, src_id)
                 attempts += 1
             if state not in ACTIVE_SOURCE_STATES:
