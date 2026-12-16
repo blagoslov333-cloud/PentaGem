@@ -105,6 +105,7 @@ class CutoverManager:
             "hooks.json",
             "rules/AGENTS.md",
             "skills/pentagem/SKILL.md",
+            "skills/pentagem-distill/SKILL.md",
         )
         for rel in required:
             if not (self._plugin_source / rel).exists():

@@ -5,7 +5,8 @@
   "description": "Zero-GUI five-platform orchestration plugin uniting Antigravity, Google Drive, Google Colab, Gemini Notebook, and Gemini App.",
   "suggestedPrompts": [
     "Sync workspace docs to NotebookLM and query grounded citations",
-    "Generate a NotebookLM Studio audio overview or briefing",
-    "Check PentaGem quota envelope and Colab GPU budget"
+    "Run a headless Python/GPU job on Google Colab via bridge_colab_compute",
+    "Generate a NotebookLM Studio report or Gemini App media asset at $0",
+    "Run a /distill falsification pipeline with Double-Grill gates"
   ]
 }

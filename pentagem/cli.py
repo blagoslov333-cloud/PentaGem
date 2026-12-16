@@ -34,6 +34,7 @@ from pentagem.mcp_pipe import PIPE_NAME, build_default_mcp_server, serve_mcp_pip
 from pentagem.nightly_runner import NightlyRunner
 from pentagem.nightly_ticket import NightlyTicketManager
 from pentagem.oauth import REQUIRED_GOOGLE_SCOPES, GooglePkceAuthManager
+from pentagem.plugin_bridge_sync import sync_owned_plugin_bridges
 from pentagem.ports import BrowserLauncherPort, ClockPort, OAuthHttpPort
 from pentagem.quota_pacer import AutoQuotaPacer
 from pentagem.wal_saga import JobState, WalSagaStore
@@ -185,9 +186,11 @@ def _build_parser() -> argparse.ArgumentParser:
     mode_grp.add_argument("--verify", action="store_true")
     mode_grp.add_argument("--apply", action="store_true")
     mode_grp.add_argument("--rollback", action="store_true")
+    mode_grp.add_argument("--sync-bridges", action="store_true")
     cutover_p.add_argument("--dry-run", action="store_true")
     cutover_p.add_argument("--target-root", type=Path, default=None)
     cutover_p.add_argument("--extra-rules-dir", type=Path, default=None)
+    cutover_p.add_argument("--plugins-root", type=Path, default=None)
 
     return parser
 
@@ -769,6 +772,36 @@ def main(
         return _handle_nightly(args, dpapi=dpapi, clock=clk, out=out)
 
     mgr = CutoverManager(plugin_source=Path(__file__).resolve().parents[1] / "plugin")
+    if args.sync_bridges:
+        plugins_root = (
+            args.plugins_root
+            if args.plugins_root is not None
+            else (
+                args.target_root / "plugins"
+                if args.target_root is not None
+                else Path.home() / ".gemini" / "config" / "plugins"
+            )
+        )
+        rep = sync_owned_plugin_bridges(plugins_root, dry_run=args.dry_run)
+        _emit(
+            out,
+            {
+                "mode": "sync_bridges",
+                "dry_run": args.dry_run,
+                "plugins_root": str(rep.plugins_root),
+                "changed_count": rep.changed_count,
+                "updated_files": [str(p) for p in rep.updated_files],
+                "unchanged_files": [str(p) for p in rep.unchanged_files],
+                "missing_owned_plugins": list(rep.missing_owned_plugins),
+                "skipped_external_plugins": list(rep.skipped_external_plugins),
+                "skipped_legacy_plugins": list(rep.skipped_legacy_plugins),
+                "concat_rule_changed": bool(
+                    rep.concat_rule_patch and rep.concat_rule_patch.changed
+                ),
+            },
+        )
+        return 0
+
     if args.verify:
         extra_rules = (
             list(args.extra_rules_dir.glob("*/rules/*.md")) if args.extra_rules_dir else []
