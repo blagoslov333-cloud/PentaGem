@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -56,15 +57,23 @@ def _build_notebook_source_payload(src: dict[str, object]) -> dict[str, object]:
 
 
 def _tier_to_runtime_spec(tier: str) -> dict[str, str]:
-    clean = tier.strip().upper()
-    if clean == "CPU":
-        return {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"}
+    clean = tier.strip().upper().replace("-", "_")
+    shape = "SHAPE_STANDARD"
+    if clean.endswith("_HIGHMEM"):
+        shape = "SHAPE_HIGHMEM"
+        clean = clean.removesuffix("_HIGHMEM")
+    elif clean.endswith("_STD"):
+        clean = clean.removesuffix("_STD")
+    elif clean.endswith("_STANDARD"):
+        clean = clean.removesuffix("_STANDARD")
+    if clean in {"CPU", "NONE", "DEFAULT"}:
+        return {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": shape}
     if clean in {"V5E1", "V6E1"}:
-        return {"variant": "VARIANT_TPU", "accelerator": clean, "shape": "SHAPE_STANDARD"}
+        return {"variant": "VARIANT_TPU", "accelerator": clean, "shape": shape}
     return {
         "variant": "VARIANT_GPU",
         "accelerator": clean or "T4",
-        "shape": "SHAPE_STANDARD",
+        "shape": shape,
     }
 
 
@@ -248,6 +257,65 @@ class HttpxColabApiAdapter:
             "X-Goog-User-Project": user_project,
         }
 
+    def get_subscription(
+        self,
+        *,
+        user_project: str,
+        access_token: str,
+    ) -> dict[str, Any]:
+        """Read-only GET /v1beta/subscription returning account subscription tier."""
+        resp = self._client.get(
+            f"{self._base_url}/subscription",
+            headers=self._oauth_headers(user_project, access_token),
+        )
+        resp.raise_for_status()
+        return dict(resp.json())
+
+    def list_runtime_specs(
+        self,
+        *,
+        user_project: str,
+        access_token: str,
+    ) -> list[dict[str, Any]]:
+        """Read-only GET /v1beta/runtimespecs returning eligible CPU/GPU/TPU specs."""
+        resp = self._client.get(
+            f"{self._base_url}/runtimespecs",
+            headers=self._oauth_headers(user_project, access_token),
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        specs = payload.get("runtimeSpecs", []) if isinstance(payload, dict) else []
+        return [dict(item) for item in specs if isinstance(item, dict)]
+
+    def list_runtimes(
+        self,
+        *,
+        user_project: str,
+        access_token: str,
+    ) -> list[dict[str, Any]]:
+        """Read-only GET /v1beta/runtimes returning active runtimes with proxy tokens redacted."""
+        resp = self._client.get(
+            f"{self._base_url}/runtimes",
+            headers=self._oauth_headers(user_project, access_token),
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        raw_runtimes = payload.get("runtimes", []) if isinstance(payload, dict) else []
+        sanitized: list[dict[str, Any]] = []
+        for item in raw_runtimes:
+            if not isinstance(item, dict):
+                continue
+            row = dict(item)
+            raw_name = str(row.get("name", ""))
+            row["runtime_id"] = raw_name.removeprefix("runtimes/")
+            conn = row.get("connectionInfo")
+            if isinstance(conn, dict):
+                row["connectionInfo"] = {
+                    k: ("[REDACTED]" if k == "token" else v) for k, v in conn.items()
+                }
+            sanitized.append(row)
+        return sanitized
+
     def create_runtime(
         self,
         *,
@@ -263,6 +331,17 @@ class HttpxColabApiAdapter:
             params={"requestId": req_id},
             json={"runtimeSpec": _tier_to_runtime_spec(tier)},
         )
+        if resp.status_code == 429:
+            body_txt = resp.text[:400]
+            if "Create Runtime requests per minute" in body_txt:
+                raise RuntimeError(
+                    f"COLAB_CREATE_RATE_LIMITED (429): {tier} hit per-minute Create Runtime limit "
+                    "(reuse a warm runtime via execute_batch instead of per-job create/delete)"
+                )
+            if "TOO_MANY_ACTIVE_RUNTIMES" in body_txt:
+                raise RuntimeError(
+                    f"COLAB_TOO_MANY_ACTIVE_RUNTIMES (429): account GPU slot occupied ({tier})"
+                )
         resp.raise_for_status()
         data = dict(resp.json())
         op_name = str(data.get("name", ""))
@@ -343,6 +422,7 @@ class HttpxColabApiAdapter:
         proxy_url: str,
         proxy_token: str,
         code: str,
+        timeout_sec: float = 60.0,
     ) -> dict[str, Any]:
         from datetime import UTC, datetime
 
@@ -393,14 +473,15 @@ class HttpxColabApiAdapter:
             with ws_connect(
                 ws_url,
                 additional_headers=proxy_headers,
-                ping_interval=None,
+                ping_interval=20,
+                ping_timeout=20,
                 open_timeout=20,
                 close_timeout=5,
             ) as ws:
                 ws.send(req_frame)
-                deadline = time.monotonic() + 60.0
+                deadline = time.monotonic() + max(0.1, float(timeout_sec))
                 while time.monotonic() < deadline:
-                    raw = ws.recv(timeout=max(1.0, deadline - time.monotonic()))
+                    raw = ws.recv(timeout=max(0.1, deadline - time.monotonic()))
                     frame = json.loads(raw)
                     if (frame.get("parent_header") or {}).get("msg_id") != msg_id:
                         continue
@@ -431,6 +512,78 @@ class HttpxColabApiAdapter:
             res["error"] = "; ".join(errors)
         return res
 
+    def stage_cas_input(
+        self,
+        *,
+        runtime_id: str,
+        proxy_url: str,
+        proxy_token: str,
+        cas_hash: str,
+        data: bytes,
+    ) -> None:
+        """Upload a CAS blob into /content/cas_in/<sha256> via Jupyter Contents API."""
+        del runtime_id
+        base = proxy_url.rstrip("/")
+        proxy_headers = {"X-Colab-Runtime-Proxy-Token": proxy_token, "Origin": base}
+        validate_zero_oauth(proxy_headers)
+        # Ensure /content/cas_in directory exists
+        dir_payload = {"type": "directory"}
+        validate_zero_oauth(proxy_headers, json.dumps(dir_payload))
+        dir_resp = self._client.put(
+            f"{base}/api/contents/cas_in",
+            headers=proxy_headers,
+            json=dir_payload,
+        )
+        if dir_resp.status_code not in (200, 201, 409):
+            dir_resp.raise_for_status()
+
+        b64_content = base64.b64encode(data).decode("ascii")
+        file_payload = {
+            "type": "file",
+            "format": "base64",
+            "content": b64_content,
+        }
+        # Header check only: binary CAS blobs are already screened by DlpScanner,
+        # whereas random base64 bytes can contain substrings like 'bearer'.
+        validate_zero_oauth(proxy_headers)
+        file_resp = self._client.put(
+            f"{base}/api/contents/cas_in/{cas_hash}",
+            headers=proxy_headers,
+            json=file_payload,
+            timeout=120.0,
+        )
+        file_resp.raise_for_status()
+
+    def download_cas_output(
+        self,
+        *,
+        runtime_id: str,
+        proxy_url: str,
+        proxy_token: str,
+        rel_path: str,
+    ) -> bytes:
+        """Download a declared output file from /content/<rel_path> via Jupyter Contents API."""
+        del runtime_id
+        clean_rel = rel_path.strip().lstrip("/")
+        if not clean_rel or ".." in Path(clean_rel).parts:
+            raise ValueError(f"Invalid PENTAGEM_CAS_OUT path: {rel_path!r}")
+        base = proxy_url.rstrip("/")
+        proxy_headers = {"X-Colab-Runtime-Proxy-Token": proxy_token, "Origin": base}
+        validate_zero_oauth(proxy_headers, clean_rel)
+        resp = self._client.get(
+            f"{base}/api/contents/{clean_rel}",
+            headers=proxy_headers,
+            params={"content": "1", "format": "base64"},
+            timeout=120.0,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        fmt = payload.get("format")
+        content = payload.get("content", "")
+        if fmt == "base64":
+            return base64.b64decode(str(content))
+        return str(content).encode("utf-8")
+
     def execute_command(
         self,
         *,
@@ -438,6 +591,7 @@ class HttpxColabApiAdapter:
         script_or_notebook: str,
         proxy_token: str,
         checkpoint_cas_hash: str | None = None,
+        timeout_sec: float = 60.0,
     ) -> dict[str, Any]:
         headers = {"X-Colab-Runtime-Proxy-Token": proxy_token}
         validate_zero_oauth(headers, script_or_notebook)
@@ -447,6 +601,7 @@ class HttpxColabApiAdapter:
                 proxy_url=self._runtime_urls[bare_id],
                 proxy_token=proxy_token,
                 code=script_or_notebook,
+                timeout_sec=float(timeout_sec),
             )
         body: dict[str, Any] = {"script_or_notebook": script_or_notebook}
         if checkpoint_cas_hash is not None:
@@ -455,6 +610,7 @@ class HttpxColabApiAdapter:
             f"{self._base_url}/runtimes/{bare_id}:execute",
             headers=headers,
             json=body,
+            timeout=float(timeout_sec),
         )
         resp.raise_for_status()
         return dict(resp.json())

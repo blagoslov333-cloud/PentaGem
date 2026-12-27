@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import logging
 import sqlite3
+from collections.abc import Generator
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
@@ -11,6 +14,13 @@ from pathlib import Path
 from typing import Any, Literal
 
 from pentagem.ports import ClockPort
+
+logger = logging.getLogger(__name__)
+
+SCHEMA_VERSION = 1
+_DEFAULT_BUSY_TIMEOUT_MS = 5000
+_CACHE_SIZE_KIB = -64000
+_MMAP_SIZE_BYTES = 268435456
 
 
 class JobState(StrEnum):
@@ -53,47 +63,120 @@ class GateState:
     updated_at: datetime
 
 
+def _row_to_job(row: sqlite3.Row) -> JobRecord:
+    return JobRecord(
+        job_id=row["job_id"],
+        kind=row["kind"],
+        slug=row["slug"],
+        workspace_root=Path(row["workspace_root"]),
+        state=JobState(row["state"]),
+        payload=json.loads(row["payload_json"]),
+        created_at=datetime.fromisoformat(row["created_at"]),
+        updated_at=datetime.fromisoformat(row["updated_at"]),
+    )
+
+
 class WalSagaStore:
     """SQLite WAL-mode saga store with atomic transitions and Double-Grill locks."""
 
-    def __init__(self, db_path: Path, clock: ClockPort) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        clock: ClockPort,
+        *,
+        busy_timeout_ms: int = _DEFAULT_BUSY_TIMEOUT_MS,
+    ) -> None:
         self._db_path = db_path
         self._clock = clock
+        self._busy_timeout_ms = busy_timeout_ms
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._init_schema()
+        self._migrate_schema()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self._db_path, timeout=30.0, isolation_level="IMMEDIATE")
+        timeout_s = max(0.001, self._busy_timeout_ms / 1000.0)
+        conn = sqlite3.connect(self._db_path, timeout=timeout_s, autocommit=True)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA foreign_keys=ON;")
+        try:
+            # Configure busy_timeout first so subsequent WAL/schema PRAGMAs honor it.
+            conn.execute(f"PRAGMA busy_timeout={int(self._busy_timeout_ms)};")
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA foreign_keys=ON;")
+            conn.execute("PRAGMA temp_store=MEMORY;")
+            conn.execute(f"PRAGMA cache_size={_CACHE_SIZE_KIB};")
+            conn.execute(f"PRAGMA mmap_size={_MMAP_SIZE_BYTES};")
+        except sqlite3.OperationalError as exc:
+            logger.error("SQLite operational error (%s): %s", exc.sqlite_errorname, exc)
+            conn.close()
+            raise
         return conn
 
-    def _init_schema(self) -> None:
-        with self._connect() as conn:
-            conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS saga_jobs (
-                    job_id TEXT PRIMARY KEY,
-                    kind TEXT NOT NULL,
-                    slug TEXT NOT NULL,
-                    workspace_root TEXT NOT NULL,
-                    state TEXT NOT NULL,
-                    payload_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS gate_approvals (
-                    slug TEXT NOT NULL,
-                    gate TEXT NOT NULL,
-                    approved INTEGER NOT NULL,
-                    note TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    PRIMARY KEY (slug, gate)
-                );
-                """
-            )
+    @contextlib.contextmanager
+    def _immediate_transaction(
+        self,
+        conn: sqlite3.Connection,
+    ) -> Generator[sqlite3.Connection, None, None]:
+        try:
+            conn.execute("BEGIN IMMEDIATE;")
+        except sqlite3.OperationalError as exc:
+            logger.error("SQLite operational error (%s): %s", exc.sqlite_errorname, exc)
+            raise
+        try:
+            yield conn
+            conn.execute("COMMIT;")
+        except sqlite3.OperationalError as exc:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            logger.error("SQLite operational error (%s): %s", exc.sqlite_errorname, exc)
+            raise
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK;")
+            raise
+
+    def _migrate_schema(self) -> None:
+        with contextlib.closing(self._connect()) as conn:
+            current_version = int(conn.execute("PRAGMA user_version;").fetchone()[0])
+            if current_version >= SCHEMA_VERSION:
+                return
+            with self._immediate_transaction(conn):
+                current_version = int(conn.execute("PRAGMA user_version;").fetchone()[0])
+                while current_version < SCHEMA_VERSION:
+                    if current_version == 0:
+                        conn.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS saga_jobs (
+                                job_id TEXT PRIMARY KEY,
+                                kind TEXT NOT NULL,
+                                slug TEXT NOT NULL,
+                                workspace_root TEXT NOT NULL,
+                                state TEXT NOT NULL,
+                                payload_json TEXT NOT NULL,
+                                created_at TEXT NOT NULL,
+                                updated_at TEXT NOT NULL
+                            )
+                            """
+                        )
+                        conn.execute(
+                            """
+                            CREATE TABLE IF NOT EXISTS gate_approvals (
+                                slug TEXT NOT NULL,
+                                gate TEXT NOT NULL,
+                                approved INTEGER NOT NULL,
+                                note TEXT NOT NULL,
+                                updated_at TEXT NOT NULL,
+                                PRIMARY KEY (slug, gate)
+                            )
+                            """
+                        )
+                        conn.execute(
+                            """
+                            CREATE INDEX IF NOT EXISTS idx_saga_jobs_state_kind_created
+                            ON saga_jobs (state, kind, created_at)
+                            """
+                        )
+                        current_version = 1
+                        conn.execute(f"PRAGMA user_version = {current_version};")
 
     def create_job(
         self,
@@ -106,7 +189,7 @@ class WalSagaStore:
         now = self._clock.now_utc()
         now_iso = now.isoformat()
         payload_json = json.dumps(payload, sort_keys=True)
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn, self._immediate_transaction(conn):
             conn.execute(
                 """
                 INSERT INTO saga_jobs (
@@ -137,6 +220,70 @@ class WalSagaStore:
             updated_at=now,
         )
 
+    def claim_job(self, job_id: str) -> JobRecord | None:
+        """Atomically claim a specific PENDING job via single-statement UPDATE ... RETURNING."""
+        now_iso = self._clock.now_utc().isoformat()
+        with contextlib.closing(self._connect()) as conn:
+            try:
+                row = conn.execute(
+                    """
+                    UPDATE saga_jobs
+                    SET state = ?, updated_at = ?
+                    WHERE job_id = ? AND state = ?
+                    RETURNING job_id, kind, slug, workspace_root, state,
+                              payload_json, created_at, updated_at
+                    """,
+                    (JobState.RUNNING.value, now_iso, job_id, JobState.PENDING.value),
+                ).fetchone()
+            except sqlite3.OperationalError as exc:
+                logger.error("SQLite operational error (%s): %s", exc.sqlite_errorname, exc)
+                raise
+            return _row_to_job(row) if row is not None else None
+
+    def claim_next_pending_job(self, kind: str | None = None) -> JobRecord | None:
+        """Atomically claim the oldest PENDING job using UPDATE ... RETURNING."""
+        now_iso = self._clock.now_utc().isoformat()
+        with contextlib.closing(self._connect()) as conn:
+            try:
+                if kind is not None:
+                    row = conn.execute(
+                        """
+                        UPDATE saga_jobs
+                        SET state = ?, updated_at = ?
+                        WHERE job_id = (
+                            SELECT job_id
+                            FROM saga_jobs
+                            WHERE state = ? AND kind = ?
+                            ORDER BY created_at ASC, rowid ASC
+                            LIMIT 1
+                        )
+                        RETURNING job_id, kind, slug, workspace_root, state,
+                                  payload_json, created_at, updated_at
+                        """,
+                        (JobState.RUNNING.value, now_iso, JobState.PENDING.value, kind),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        """
+                        UPDATE saga_jobs
+                        SET state = ?, updated_at = ?
+                        WHERE job_id = (
+                            SELECT job_id
+                            FROM saga_jobs
+                            WHERE state = ?
+                            ORDER BY created_at ASC, rowid ASC
+                            LIMIT 1
+                        )
+                        RETURNING job_id, kind, slug, workspace_root, state,
+                                  payload_json, created_at, updated_at
+                        """,
+                        (JobState.RUNNING.value, now_iso, JobState.PENDING.value),
+                    ).fetchone()
+            except sqlite3.OperationalError as exc:
+                logger.error("SQLite operational error (%s): %s", exc.sqlite_errorname, exc)
+                raise
+            return _row_to_job(row) if row is not None else None
+
     def transition_job(
         self,
         job_id: str,
@@ -145,7 +292,7 @@ class WalSagaStore:
     ) -> JobRecord:
         now = self._clock.now_utc()
         now_iso = now.isoformat()
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn, self._immediate_transaction(conn):
             row = conn.execute(
                 "SELECT * FROM saga_jobs WHERE job_id = ?",
                 (job_id,),
@@ -175,23 +322,12 @@ class WalSagaStore:
             )
 
     def get_job(self, job_id: str) -> JobRecord | None:
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             row = conn.execute(
                 "SELECT * FROM saga_jobs WHERE job_id = ?",
                 (job_id,),
             ).fetchone()
-            if row is None:
-                return None
-            return JobRecord(
-                job_id=row["job_id"],
-                kind=row["kind"],
-                slug=row["slug"],
-                workspace_root=Path(row["workspace_root"]),
-                state=JobState(row["state"]),
-                payload=json.loads(row["payload_json"]),
-                created_at=datetime.fromisoformat(row["created_at"]),
-                updated_at=datetime.fromisoformat(row["updated_at"]),
-            )
+            return _row_to_job(row) if row is not None else None
 
     def record_gate_approval(
         self,
@@ -201,7 +337,7 @@ class WalSagaStore:
         note: str = "",
     ) -> GateState:
         now = self._clock.now_utc()
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn, self._immediate_transaction(conn):
             conn.execute(
                 """
                 INSERT INTO gate_approvals (slug, gate, approved, note, updated_at)
@@ -228,7 +364,7 @@ class WalSagaStore:
         if not required:
             return
 
-        with self._connect() as conn:
+        with contextlib.closing(self._connect()) as conn:
             rows = conn.execute(
                 "SELECT gate, approved FROM gate_approvals WHERE slug = ?",
                 (slug,),

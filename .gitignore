@@ -26,6 +26,7 @@ __pycache__/
 .venv/
 node_modules/
 .pytest_cache/
+.testmondata*
 .ruff_cache/
 .mypy_cache/
 *.egg-info/

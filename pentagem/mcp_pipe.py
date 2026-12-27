@@ -150,6 +150,9 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "action": {"type": "string"},
             "script_or_notebook": {"type": "string"},
             "input_cas_hashes": {"type": "array", "items": {"type": "string"}},
+            "batch_jobs": {"type": "array", "items": {"type": "object"}},
+            "stop_on_error": {"type": "boolean"},
+            "include_remote": {"type": "boolean"},
             "accelerator_tier": {"type": "string"},
             "exact_tier_only": {"type": "boolean"},
             "checkpoint_interval_sec": {"type": "integer"},
@@ -469,6 +472,8 @@ def build_default_mcp_server(
                 clock=clk,
                 user_project=quota_project,
                 access_token_provider=_token_provider,
+                quota_pacer=pacer,
+                quota_snapshot_path=root / "colab_quota_snapshot.json",
             )
             state["colab"] = svc
 
@@ -651,6 +656,9 @@ def build_default_mcp_server(
             async_queue=bool(clean.get("async_queue", False)),
             workspace_root=ws,
             trusted_ctx=None,
+            batch_jobs=clean.get("batch_jobs"),
+            stop_on_error=bool(clean.get("stop_on_error", False)),
+            include_remote=bool(clean.get("include_remote", False)),
         )
         return _json_safe(asdict(env))
 

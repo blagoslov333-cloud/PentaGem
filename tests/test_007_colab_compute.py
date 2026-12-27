@@ -272,3 +272,221 @@ def test_guaranteed_delete_reaper_on_crash_and_startup_orphan_recovery(tmp_path:
     assert reaped == ["rt-h100-99"]
     assert "rt-h100-99" in api.deleted_runtimes
     assert svc.active_gpu_runtimes == 0
+
+
+def test_execute_job_timeout_propagation_and_single_runtime_cas_roundtrip(tmp_path: Path) -> None:
+    """execute_job stages input_cas_hashes, propagates timeout_sec, and seals PENTAGEM_CAS_OUT."""
+    events: list[tuple[str, Any]] = []
+    out_bytes = b"sealed-model-weights-v1"
+    out_sha = hashlib.sha256(out_bytes).hexdigest()
+
+    class SingleRuntimeFakeApi(FakeColabApi):
+        def stage_cas_input(
+            self,
+            *,
+            runtime_id: str,
+            proxy_url: str,
+            proxy_token: str,
+            cas_hash: str,
+            data: bytes,
+        ) -> None:
+            events.append(("stage", runtime_id, proxy_url, proxy_token, cas_hash, data))
+
+        def execute_command(
+            self,
+            *,
+            runtime_id: str,
+            script_or_notebook: str,
+            proxy_token: str,
+            checkpoint_cas_hash: str | None = None,
+            timeout_sec: float = 60.0,
+        ) -> dict[str, Any]:
+            events.append(("exec", runtime_id, timeout_sec))
+            return {
+                "output": "training complete\nPENTAGEM_CAS_OUT:outputs/model.bin\n",
+                "checkpoint_sha256": "ckpt-fallback",
+            }
+
+        def download_cas_output(
+            self,
+            *,
+            runtime_id: str,
+            proxy_url: str,
+            proxy_token: str,
+            rel_path: str,
+        ) -> bytes:
+            events.append(("download", runtime_id, proxy_url, proxy_token, rel_path))
+            return out_bytes
+
+    api = SingleRuntimeFakeApi()
+    svc, cas, _wal, api, _proxy, _clk = _make_service(tmp_path, api=api)
+
+    in_bytes = b"input-dataset-payload"
+    in_sha = cas.put_blob(in_bytes, TtlClass.WORKING_BUS_30D).sha256
+
+    res = svc.handle(
+        action="execute_job",
+        script_or_notebook="print('run')",
+        input_cas_hashes=[in_sha],
+        accelerator_tier="H100",
+        timeout_sec=1234,
+    )
+
+    assert res.status == "ok"
+    assert res.cas_hash == out_sha
+    assert res.metadata["output_cas_hashes"] == {"outputs/model.bin": out_sha}
+    assert cas.get_blob(out_sha).read_bytes() == out_bytes
+    assert [e[0] for e in events] == ["stage", "exec", "download"]
+    # Same runtime used for stage, exec, and download; deleted only once at the end
+    assert events[0][1] == events[1][1] == events[2][1]
+    assert events[1][2] == 1234.0
+    assert len(api.deleted_runtimes) == 1
+
+
+def test_httpx_colab_adapter_stage_and_download_zero_oauth(tmp_path: Path) -> None:
+    """HttpxColabApiAdapter stages /api/contents/cas_in/<sha> and downloads outputs with 0-OAuth."""
+    import base64
+
+    import httpx
+
+    from pentagem.adapters_rest import HttpxColabApiAdapter
+    from pentagem.proxy_stream import ZeroOAuthViolationError
+
+    del tmp_path
+    requests_seen: list[tuple[str, str, dict[str, str], bytes]] = []
+    out_payload = b"hello-cas-out"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests_seen.append(
+            (request.method, str(request.url), dict(request.headers), request.content)
+        )
+        if request.method == "PUT" and request.url.path.endswith("/api/contents/cas_in"):
+            return httpx.Response(201, json={"type": "directory"})
+        if request.method == "PUT" and "/api/contents/cas_in/" in request.url.path:
+            return httpx.Response(201, json={"type": "file"})
+        if request.method == "GET" and request.url.path.endswith("/api/contents/outputs/res.bin"):
+            return httpx.Response(
+                200,
+                json={
+                    "type": "file",
+                    "format": "base64",
+                    "content": base64.b64encode(out_payload).decode("ascii"),
+                },
+            )
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    adapter = HttpxColabApiAdapter(client=client)
+
+    in_data = b"staged-input-bytes"
+    in_sha = hashlib.sha256(in_data).hexdigest()
+    adapter.stage_cas_input(
+        runtime_id="rt-1",
+        proxy_url="https://proxy.example.com",
+        proxy_token="tok-proxy-1",
+        cas_hash=in_sha,
+        data=in_data,
+    )
+    downloaded = adapter.download_cas_output(
+        runtime_id="rt-1",
+        proxy_url="https://proxy.example.com",
+        proxy_token="tok-proxy-1",
+        rel_path="outputs/res.bin",
+    )
+    assert downloaded == out_payload
+    assert len(requests_seen) == 3
+    for _m, _u, hdrs, _body in requests_seen:
+        assert hdrs.get("x-colab-runtime-proxy-token") == "tok-proxy-1"
+        assert "authorization" not in hdrs
+
+    # Path traversal must be rejected
+    try:
+        adapter.download_cas_output(
+            runtime_id="rt-1",
+            proxy_url="https://proxy.example.com",
+            proxy_token="tok-proxy-1",
+            rel_path="../../etc/passwd",
+        )
+        raise AssertionError("Expected ValueError for path traversal")
+    except ValueError:
+        pass
+
+    # Zero-OAuth must block bearer tokens in proxy_token
+    try:
+        adapter.stage_cas_input(
+            runtime_id="rt-1",
+            proxy_url="https://proxy.example.com",
+            proxy_token="Bearer ya29.secret",
+            cas_hash=in_sha,
+            data=in_data,
+        )
+        raise AssertionError("Expected ZeroOAuthViolationError")
+    except ZeroOAuthViolationError:
+        pass
+
+
+def test_execute_job_surfaces_execution_error_when_no_outputs(tmp_path: Path) -> None:
+    """When execute_command returns error and no PENTAGEM_CAS_OUT, return status='error'."""
+
+    class ErrorFakeApi(FakeColabApi):
+        def execute_command(
+            self,
+            *,
+            runtime_id: str,
+            script_or_notebook: str,
+            proxy_token: str,
+            checkpoint_cas_hash: str | None = None,
+            timeout_sec: float = 60.0,
+        ) -> dict[str, Any]:
+            del runtime_id, script_or_notebook, proxy_token, checkpoint_cas_hash, timeout_sec
+            return {
+                "output": "partial stdout",
+                "error": "ModuleNotFoundError: No module named 'pytesseract'",
+                "checkpoint_sha256": "abc",
+            }
+
+    svc, _cas, _wal, _api, _proxy, _clk = _make_service(tmp_path, api=ErrorFakeApi())
+    res = svc.handle(
+        action="execute_job",
+        script_or_notebook="import pytesseract",
+        accelerator_tier="H100",
+    )
+    assert res.status == "error"
+    assert res.error_code == "COLAB_EXECUTION_ERROR"
+    assert "pytesseract" in str(res.remediation)
+    assert res.metadata["error"] == "ModuleNotFoundError: No module named 'pytesseract'"
+    assert res.metadata["output"] == "partial stdout"
+
+
+def test_fresh_access_token_fetched_for_delete_runtime_on_mid_run_expiry(tmp_path: Path) -> None:
+    """access_token_provider() is called fresh on delete_runtime so mid-run expiry never 401s."""
+    tokens_iter = iter(["tok-expired", "tok-fresh"])
+    seen_create_tokens: list[str] = []
+    seen_delete_tokens: list[str] = []
+
+    class TokenTrackingApi(FakeColabApi):
+        def create_runtime(
+            self, *, tier: str, user_project: str, access_token: str
+        ) -> dict[str, Any]:
+            seen_create_tokens.append(access_token)
+            return super().create_runtime(
+                tier=tier, user_project=user_project, access_token=access_token
+            )
+
+        def delete_runtime(self, *, runtime_id: str, user_project: str, access_token: str) -> None:
+            seen_delete_tokens.append(access_token)
+            super().delete_runtime(
+                runtime_id=runtime_id, user_project=user_project, access_token=access_token
+            )
+
+    svc, _cas, _wal, _api, _proxy, _clk = _make_service(tmp_path, api=TokenTrackingApi())
+    svc._access_token_provider = lambda: next(tokens_iter)
+
+    res = svc.handle(
+        action="execute_job",
+        script_or_notebook="print('ok')",
+        accelerator_tier="L4",
+    )
+    assert res.status == "ok"
+    assert seen_create_tokens == ["tok-expired"]
+    assert seen_delete_tokens == ["tok-fresh"]

@@ -10,6 +10,7 @@ from pentagem.airgap import AirgapPolicyLoader
 from pentagem.attestation import ContextAttestationVerifier
 from pentagem.nightly_ticket import NightlyTicketManager
 from pentagem.quota_pacer import AutoQuotaPacer
+from pentagem.second_brain import check_sqlite_version
 from pentagem.wal_saga import WalSagaStore
 
 
@@ -65,11 +66,7 @@ class ControlService:
         workspace_root: Path | None = None,
         trusted_ctx: dict[str, Any] | None = None,
     ) -> ControlResultEnvelope:
-        if (
-            self._attestation is not None
-            and trusted_ctx is not None
-            and workspace_root is not None
-        ):
+        if self._attestation is not None and trusted_ctx is not None and workspace_root is not None:
             self._attestation.verify_and_authorize(
                 tool_name=f"pentagem_control:{action}",
                 args={
@@ -226,11 +223,18 @@ class ControlService:
                             "SELECT COUNT(*) AS cnt FROM colab_gpu_leases WHERE status = 'ACTIVE'"
                         ).fetchone()
                         active_leases = int(row["cnt"]) if row else 0
+            sqlite_status = check_sqlite_version()
             return ControlResultEnvelope(
                 status="ok",
                 action=action,
                 model_calls=0,
-                metadata={"job_id": job_id, "active_gpu_leases": active_leases},
+                metadata={
+                    "job_id": job_id,
+                    "active_gpu_leases": active_leases,
+                    "sqlite_version": sqlite_status.version,
+                    "sqlite_fts5_safe": sqlite_status.is_safe,
+                    "sqlite_advisory": sqlite_status.advisory,
+                },
             )
 
         return ControlResultEnvelope(

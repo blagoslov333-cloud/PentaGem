@@ -15,6 +15,7 @@ import pytest
 from pentagem.cas import DlpBlockedError, NvmeCasStore
 from pentagem.cdp_supervisor import (
     SW_SHOWMINNOACTIVE,
+    WINDOWS_ANTI_OCCLUSION_ARGS,
     CdpSupervisor,
     NamedPipeMultiplexClient,
     NamedPipeServerPool,
@@ -172,6 +173,8 @@ def test_supervisor_zero_tcp_and_tab_survival_on_client_disconnect() -> None:
     assert launch["show_window"] == SW_SHOWMINNOACTIVE == 7
     assert len(launch["lp_reserved2"]) == 49
     assert "--remote-debugging-pipe" in launch["args"]
+    for flag in WINDOWS_ANTI_OCCLUSION_ARGS:
+        assert flag in launch["args"]
     assert not any("--remote-debugging-port" in a for a in launch["args"])
 
     tid = supervisor.open_background_tab("https://example.com")

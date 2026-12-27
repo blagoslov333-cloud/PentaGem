@@ -26,18 +26,45 @@ from pentagem.adapters_cdp import (
     default_chrome_executable,
     serve_cdp_supervisor_pipe,
 )
+from pentagem.adapters_rest import (
+    HttpxColabApiAdapter,
+    HttpxColabProxyStreamAdapter,
+    build_lazy_oauth_manager,
+)
 from pentagem.airgap import AirgapAllowlist, AirgapPolicyLoader
+from pentagem.cas import NvmeCasStore
 from pentagem.chrome_auth import ChromeCleanAuthBootstrap
+from pentagem.colab_compute import ColabComputeService
+from pentagem.colab_quota import (
+    DEFAULT_BILLING_DAY,
+    DEFAULT_MONTHLY_GRANT_CU,
+    ColabQuotaSnapshot,
+    compute_expiry_pacing,
+    fetch_live_ccu_info_via_cdp,
+    load_quota_snapshot,
+    rates_table_dict,
+    save_quota_snapshot,
+)
 from pentagem.cutover import CutoverManager
 from pentagem.dpapi import DpapiSecretStore
 from pentagem.mcp_pipe import PIPE_NAME, build_default_mcp_server, serve_mcp_pipe
 from pentagem.nightly_runner import NightlyRunner
 from pentagem.nightly_ticket import NightlyTicketManager
-from pentagem.oauth import REQUIRED_GOOGLE_SCOPES, GooglePkceAuthManager
+from pentagem.oauth import REQUIRED_GOOGLE_SCOPES, AuthRequiredError, GooglePkceAuthManager
 from pentagem.plugin_bridge_sync import sync_owned_plugin_bridges
 from pentagem.ports import BrowserLauncherPort, ClockPort, OAuthHttpPort
 from pentagem.quota_pacer import AutoQuotaPacer
 from pentagem.wal_saga import JobState, WalSagaStore
+from pentagem.worker_profiles import (
+    DEFAULT_CONTEXT_WINDOW_TOKENS,
+    DEFAULT_LOG_MAX_CHARS,
+    compute_transcript_meter,
+    format_passive_meter_line,
+    get_worker_profile,
+    middle_truncate_log,
+    profiles_summary_dict,
+    select_profile_for_model,
+)
 
 _TERMINAL_OR_GATE_STATES = {
     JobState.COMPLETED,
@@ -124,6 +151,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     auth_p.add_argument("--interactive", action="store_true")
     auth_p.add_argument("--manual", action="store_true")
+    auth_p.add_argument("--reuse-existing", action="store_true")
     auth_p.add_argument(
         "--profile-dir", type=Path, default=Path.home() / ".pentagem" / "chrome-profile"
     )
@@ -148,10 +176,25 @@ def _build_parser() -> argparse.ArgumentParser:
     quota_p = sub.add_parser("quota")
     quota_p.add_argument("action", choices=["status", "reset"])
     quota_p.add_argument("--db-path", type=Path, default=Path.home() / ".pentagem" / "quota.db")
-    quota_p.add_argument("--live-cu-balance", type=float, default=2000.0)
-    quota_p.add_argument("--days-left", type=int, default=30)
-    quota_p.add_argument("--monthly-pool-cu", type=float, default=2000.0)
+    quota_p.add_argument("--snapshot-path", type=Path, default=None)
+    quota_p.add_argument("--live-cu-balance", type=float, default=None)
+    quota_p.add_argument("--days-left", type=int, default=None)
+    quota_p.add_argument("--monthly-pool-cu", type=float, default=DEFAULT_MONTHLY_GRANT_CU)
+    quota_p.add_argument("--billing-day", type=int, default=None)
     quota_p.add_argument("--reason", default="operator_reset")
+
+    colab_p = sub.add_parser("colab")
+    colab_p.add_argument("action", choices=["status", "rates", "reap", "snapshot"])
+    colab_p.add_argument("--state-dir", type=Path, default=Path.home() / ".pentagem")
+    colab_p.add_argument("--remote", action="store_true")
+    colab_p.add_argument("--balance-cu", type=float, default=None)
+    colab_p.add_argument("--subscription-tier", default="SUBSCRIPTION_TIER_PRO_PLUS")
+    colab_p.add_argument("--billing-day", type=int, default=DEFAULT_BILLING_DAY)
+    colab_p.add_argument("--monthly-grant-cu", type=float, default=DEFAULT_MONTHLY_GRANT_CU)
+    colab_p.add_argument("--source", default="manual_operator_snapshot")
+    colab_p.add_argument("--live-cdp", action="store_true")
+    colab_p.add_argument("--cdp-pipe-name", default=CDP_PIPE_NAME)
+    colab_p.add_argument("--client-id", default=None)
 
     airgap_p = sub.add_parser("airgap")
     airgap_p.add_argument("action", choices=["sign", "verify"])
@@ -191,6 +234,55 @@ def _build_parser() -> argparse.ArgumentParser:
     cutover_p.add_argument("--target-root", type=Path, default=None)
     cutover_p.add_argument("--extra-rules-dir", type=Path, default=None)
     cutover_p.add_argument("--plugins-root", type=Path, default=None)
+
+    dr_p = sub.add_parser("deep-research")
+    dr_p.add_argument(
+        "action",
+        choices=["budget-check", "benchmark-phase1", "harvest", "batch"],
+    )
+    dr_p.add_argument("--prompt", default=None)
+    dr_p.add_argument("--prompt-file", type=Path, default=None)
+    dr_p.add_argument("--runs", type=int, default=3)
+    dr_p.add_argument(
+        "--pause-on-plan",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    dr_p.add_argument("--timeout-s", type=float, default=180.0)
+    dr_p.add_argument("--url", action="append", default=[])
+    dr_p.add_argument(
+        "--reuse-tab",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+    )
+    dr_p.add_argument("--jobs-json", type=Path, default=None)
+    dr_p.add_argument(
+        "--manifest",
+        type=Path,
+        default=Path.home() / ".pentagem" / "deep_research_manifest.json",
+    )
+    dr_p.add_argument("--max-tabs", type=int, default=3)
+    dr_p.add_argument("--initial-inflight", type=int, default=4)
+    dr_p.add_argument("--max-inflight", type=int, default=6)
+    dr_p.add_argument("--sweep-interval", type=float, default=90.0)
+    dr_p.add_argument("--max-age-s", type=float, default=4800.0)
+    dr_p.add_argument("--force", action="store_true")
+
+    wk_p = sub.add_parser("worker")
+    wk_p.add_argument("action", choices=["profiles", "prompt", "meter", "truncate-log"])
+    wk_p.add_argument("--profile", default=None)
+    wk_p.add_argument("--model", default=None)
+    wk_p.add_argument("--needs-mcp", action="store_true")
+    wk_p.add_argument("--transcript", type=Path, default=None)
+    wk_p.add_argument(
+        "--rate-card",
+        choices=["freehand_repo", "paper_app_c"],
+        default="freehand_repo",
+    )
+    wk_p.add_argument("--context-window", type=int, default=DEFAULT_CONTEXT_WINDOW_TOKENS)
+    wk_p.add_argument("--log-file", type=Path, default=None)
+    wk_p.add_argument("--max-chars", type=int, default=DEFAULT_LOG_MAX_CHARS)
+    wk_p.add_argument("--out-log", type=Path, default=None)
 
     return parser
 
@@ -336,6 +428,7 @@ def _handle_auth(
 
     client_id = args.client_id.strip()
     client_secret = (args.client_secret or "").strip() or None
+    quota_project = args.quota_project.strip()
     if args.credentials_file is not None:
         file_cid, file_secret = _load_oauth_client_from_json(args.credentials_file)
         client_id = client_id or file_cid
@@ -352,6 +445,26 @@ def _handle_auth(
         )
         return 2
 
+    if (
+        args.reuse_existing
+        and args.token_path.is_file()
+        and (not client_secret or not quota_project)
+    ):
+        existing_mgr = GooglePkceAuthManager(
+            client_id=client_id,
+            http=http,
+            secret_store=dpapi,
+            token_path=args.token_path,
+            clock=clock,
+        )
+        try:
+            existing_rec = existing_mgr._load_record()  # noqa: SLF001
+        except AuthRequiredError:
+            existing_rec = None
+        if existing_rec is not None:
+            client_secret = client_secret or existing_rec.client_secret
+            quota_project = quota_project or existing_rec.quota_project.strip()
+
     mgr = GooglePkceAuthManager(
         client_id=client_id,
         http=http,
@@ -361,7 +474,7 @@ def _handle_auth(
         client_secret=client_secret,
     )
     if args.code:
-        if not args.code_verifier or not args.quota_project.strip():
+        if not args.code_verifier or not quota_project:
             _emit(
                 out,
                 {
@@ -375,7 +488,7 @@ def _handle_auth(
             code=_extract_oauth_code(args.code),
             code_verifier=args.code_verifier.strip(),
             redirect_uri=args.redirect_uri,
-            quota_project=args.quota_project.strip(),
+            quota_project=quota_project,
         )
         _emit(
             out,
@@ -392,7 +505,7 @@ def _handle_auth(
 
     challenge = mgr.build_authorize_url(REQUIRED_GOOGLE_SCOPES, args.redirect_uri)
     if args.interactive:
-        if not args.quota_project.strip():
+        if not quota_project:
             _emit(
                 out,
                 {
@@ -422,7 +535,7 @@ def _handle_auth(
             code=code,
             code_verifier=challenge.code_verifier,
             redirect_uri=args.redirect_uri,
-            quota_project=args.quota_project.strip(),
+            quota_project=quota_project,
         )
         _emit(
             out,
@@ -559,14 +672,12 @@ def _handle_cdp(
         pid = int(pid_file.read_text(encoding="utf-8").strip()) if pid_file.is_file() else None
         running = _is_pid_running(pid) if pid is not None else False
         health: dict[str, Any] = {}
-        if cdp_client is not None or running:
-            try:
-                health = client.call("health", {})
-                running = True
-            except CdpSupervisorUnavailableError:
-                pass
-        elif pid_file.exists() and not running:
-            pid_file.unlink()
+        try:
+            health = client.call("health", {})
+            running = True
+        except CdpSupervisorUnavailableError:
+            if pid_file.exists() and not running:
+                pid_file.unlink()
         _emit(
             out,
             {
@@ -606,23 +717,237 @@ def _handle_quota(args: argparse.Namespace, *, clock: ClockPort, out: TextIO) ->
         )
         return 0
 
-    env = pacer.compute_envelope(
-        live_cu_balance=args.live_cu_balance,
-        days_left=args.days_left,
-        monthly_pool_cu=args.monthly_pool_cu,
-    )
+    snapshot_path = args.snapshot_path or (args.db_path.parent / "colab_quota_snapshot.json")
+    telemetry_24h = pacer.summarize_telemetry(24.0)
+    env_dict: dict[str, Any] | None = None
+    pacing_dict: dict[str, Any] | None = None
+    snapshot_captured_at: str | None = None
+    remediation: str | None = None
+
+    if args.live_cu_balance is not None:
+        balance = float(args.live_cu_balance)
+        billing_day = int(args.billing_day or DEFAULT_BILLING_DAY)
+        pacing = compute_expiry_pacing(
+            balance_cu=balance,
+            now_utc=clock.now_utc(),
+            billing_day_of_month=billing_day,
+            monthly_grant_cu=float(args.monthly_pool_cu),
+        )
+        days_left = (
+            int(args.days_left) if args.days_left is not None else pacing.days_to_next_renewal
+        )
+        env = pacer.compute_envelope(
+            live_cu_balance=balance,
+            days_left=days_left,
+            monthly_pool_cu=float(args.monthly_pool_cu),
+        )
+        env_dict = asdict(env)
+        pacing_dict = asdict(pacing)
+        balance_source = "cli_override"
+    else:
+        snap = load_quota_snapshot(snapshot_path)
+        if snap is not None:
+            billing_day = int(args.billing_day or snap.billing_day_of_month)
+            monthly_pool = (
+                float(args.monthly_pool_cu)
+                if float(args.monthly_pool_cu) != DEFAULT_MONTHLY_GRANT_CU
+                else snap.monthly_grant_cu
+            )
+            pacing = compute_expiry_pacing(
+                balance_cu=snap.balance_cu,
+                now_utc=clock.now_utc(),
+                billing_day_of_month=billing_day,
+                monthly_grant_cu=monthly_pool,
+            )
+            days_left = (
+                int(args.days_left) if args.days_left is not None else pacing.days_to_next_renewal
+            )
+            env = pacer.compute_envelope(
+                live_cu_balance=snap.balance_cu,
+                days_left=days_left,
+                monthly_pool_cu=monthly_pool,
+            )
+            env_dict = asdict(env)
+            pacing_dict = asdict(pacing)
+            balance_source = f"snapshot:{snap.source}"
+            snapshot_captured_at = snap.captured_at_utc
+        else:
+            balance_source = "unmeasured"
+            remediation = (
+                "No live Colab CU snapshot found; run "
+                "`pentagem-cli colab snapshot --live-cdp` or pass `--live-cu-balance`."
+            )
+
     with pacer._connect() as conn:  # noqa: SLF001
         row = conn.execute(
             "SELECT quarantined, quarantine_reason FROM quota_state WHERE id = 1"
         ).fetchone()
+    payload: dict[str, Any] = {
+        "command": "quota",
+        "action": "status",
+        "quarantined": bool(row["quarantined"]) if row else False,
+        "quarantine_reason": str(row["quarantine_reason"]) if row else "",
+        "balance_source": balance_source,
+        "snapshot_captured_at_utc": snapshot_captured_at,
+        "snapshot_path": str(snapshot_path),
+        "envelope": env_dict,
+        "expiry_pacing": pacing_dict,
+        "telemetry_24h": telemetry_24h,
+    }
+    if remediation:
+        payload["remediation"] = remediation
+    _emit(out, payload)
+    return 0
+
+
+def _handle_colab(
+    args: argparse.Namespace,
+    *,
+    dpapi: DpapiSecretStore,
+    clock: ClockPort,
+    out: TextIO,
+    cdp_client: CdpRpcClientPort | None = None,
+    colab_api: Any | None = None,
+    http_client: Any | None = None,
+) -> int:
+    state_dir: Path = args.state_dir
+    state_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_path = state_dir / "colab_quota_snapshot.json"
+
+    if args.action == "rates":
+        _emit(
+            out,
+            {
+                "command": "colab",
+                "action": "rates",
+                "rates": rates_table_dict(),
+            },
+        )
+        return 0
+
+    if args.action == "snapshot":
+        if args.live_cdp:
+            client: CdpRpcClientPort = cdp_client or Win32CdpPipeClient(
+                pipe_name=args.cdp_pipe_name,
+                max_attempts=2,
+            )
+            snap = fetch_live_ccu_info_via_cdp(
+                client,
+                clock=clock,
+                subscription_tier=str(args.subscription_tier),
+                billing_day_of_month=int(args.billing_day),
+                monthly_grant_cu=float(args.monthly_grant_cu),
+            )
+        else:
+            if args.balance_cu is None:
+                _emit(
+                    out,
+                    {
+                        "command": "colab",
+                        "action": "snapshot",
+                        "error": "--balance-cu or --live-cdp is required",
+                    },
+                )
+                return 2
+            snap = ColabQuotaSnapshot(
+                balance_cu=float(args.balance_cu),
+                captured_at_utc=clock.now_utc().isoformat(),
+                subscription_tier=str(args.subscription_tier),
+                source=str(args.source),
+                billing_day_of_month=int(args.billing_day),
+                monthly_grant_cu=float(args.monthly_grant_cu),
+            )
+        save_quota_snapshot(snapshot_path, snap)
+        pacing = compute_expiry_pacing(
+            balance_cu=snap.balance_cu,
+            now_utc=clock.now_utc(),
+            billing_day_of_month=snap.billing_day_of_month,
+            monthly_grant_cu=snap.monthly_grant_cu,
+        )
+        _emit(
+            out,
+            {
+                "command": "colab",
+                "action": "snapshot",
+                "snapshot_path": str(snapshot_path),
+                "snapshot": snap.to_dict(),
+                "expiry_pacing": asdict(pacing),
+            },
+        )
+        return 0
+
+    wal = WalSagaStore(state_dir / "pentagem_wal.db", clock=clock)
+    cas = NvmeCasStore(state_dir / "cas", clock=clock)
+    pacer = AutoQuotaPacer(state_dir / "quota.db", clock=clock)
+
+    if colab_api is not None:
+        api = colab_api
+        quota_project = "injected-project"
+
+        def _token_provider() -> str:
+            return "injected-token"
+    else:
+        oauth_info = build_lazy_oauth_manager(
+            state_dir,
+            secret_store=dpapi,
+            clock=clock,
+            client_id=args.client_id,
+            http_client=http_client,
+        )
+        if oauth_info is None:
+            _emit(
+                out,
+                {
+                    "command": "colab",
+                    "action": args.action,
+                    "error_code": "AUTH_REQUIRED",
+                    "error": (
+                        "Google OAuth token or PENTAGEM_OAUTH_CLIENT_ID is not configured; "
+                        "run `pentagem-cli auth google` first."
+                    ),
+                },
+            )
+            return 2
+        mgr, quota_project = oauth_info
+        api = HttpxColabApiAdapter(client=http_client)
+
+        def _token_provider() -> str:
+            hdr = mgr.get_access_token(REQUIRED_GOOGLE_SCOPES).authorization
+            return hdr.removeprefix("Bearer ").strip()
+
+    svc = ColabComputeService(
+        api=api,
+        proxy_stream=HttpxColabProxyStreamAdapter(client=http_client),
+        cas=cas,
+        wal=wal,
+        clock=clock,
+        user_project=quota_project,
+        access_token_provider=_token_provider,
+        quota_pacer=pacer,
+        quota_snapshot_path=snapshot_path,
+    )
+
+    if args.action == "reap":
+        env = svc.handle(action="reap_runtime", include_remote=bool(args.remote))
+        _emit(
+            out,
+            {
+                "command": "colab",
+                "action": "reap",
+                "status": env.status,
+                **env.metadata,
+            },
+        )
+        return 0
+
+    env = svc.handle(action="probe_quota")
     _emit(
         out,
         {
-            "command": "quota",
+            "command": "colab",
             "action": "status",
-            "quarantined": bool(row["quarantined"]) if row else False,
-            "quarantine_reason": str(row["quarantine_reason"]) if row else "",
-            "envelope": asdict(env),
+            "status": env.status,
+            **env.metadata,
         },
     )
     return 0
@@ -723,6 +1048,281 @@ def _handle_nightly(
     return 0
 
 
+def _resolve_prompt_arg(args: argparse.Namespace) -> str:
+    if args.prompt_file is not None:
+        return args.prompt_file.read_text(encoding="utf-8")
+    if args.prompt is not None:
+        return str(args.prompt)
+    return ""
+
+
+def _handle_deep_research(
+    args: argparse.Namespace,
+    *,
+    out: TextIO,
+    cdp_client: CdpRpcClientPort | None = None,
+) -> int:
+    import statistics
+
+    from pentagem.deep_research_batch import (
+        AimdInflightController,
+        DeepResearchBatchRunner,
+        DeepResearchJob,
+        ProgressStallDetector,
+        StopBatchError,
+        assess_prompt_budget,
+    )
+
+    if args.action == "budget-check":
+        prompt_text = _resolve_prompt_arg(args)
+        if not prompt_text.strip():
+            _emit(
+                out,
+                {
+                    "command": "deep-research",
+                    "action": "budget-check",
+                    "error": "--prompt or --prompt-file is required",
+                },
+            )
+            return 2
+        rep = assess_prompt_budget(prompt_text)
+        _emit(out, {"command": "deep-research", "action": "budget-check", **asdict(rep)})
+        return 0
+
+    rpc_factory = (lambda: cdp_client) if cdp_client is not None else None
+    runner = DeepResearchBatchRunner(
+        rpc_factory=rpc_factory,
+        max_concurrent_tabs=max(1, args.max_tabs),
+        aimd=AimdInflightController(
+            initial_inflight=max(1, args.initial_inflight),
+            max_inflight=max(1, args.max_inflight),
+        ),
+        stall_detector=ProgressStallDetector(max_age_s=max(60.0, args.max_age_s)),
+    )
+
+    if args.action == "benchmark-phase1":
+        prompt_text = _resolve_prompt_arg(args)
+        if not prompt_text.strip():
+            _emit(
+                out,
+                {
+                    "command": "deep-research",
+                    "action": "benchmark-phase1",
+                    "error": "--prompt or --prompt-file is required",
+                },
+            )
+            return 2
+        runs: list[dict[str, Any]] = []
+        timings: list[float] = []
+        try:
+            for idx in range(1, max(1, args.runs) + 1):
+                job = DeepResearchJob(
+                    job_id=f"BENCH-{idx}",
+                    title=f"Phase1 Benchmark {idx}",
+                    prompt=prompt_text,
+                    output_path=Path(f"bench_{idx}.md"),
+                )
+                res = runner.dispatch_single(
+                    job,
+                    pause_on_plan=bool(args.pause_on_plan),
+                    timeout_phase1_s=float(args.timeout_s),
+                )
+                runs.append(res)
+                if "phase1_elapsed_s" in res:
+                    timings.append(float(res["phase1_elapsed_s"]))
+        except StopBatchError as exc:
+            _emit(
+                out,
+                {
+                    "command": "deep-research",
+                    "action": "benchmark-phase1",
+                    "halted_code": exc.code,
+                    "error": str(exc),
+                    "runs": runs,
+                },
+            )
+            return 2
+        summary = {
+            "count": len(timings),
+            "min_s": min(timings) if timings else None,
+            "median_s": round(statistics.median(timings), 2) if timings else None,
+            "max_s": max(timings) if timings else None,
+            "all_zero_reloads": all(int(r.get("reload_count", 0)) == 0 for r in runs),
+        }
+        _emit(
+            out,
+            {
+                "command": "deep-research",
+                "action": "benchmark-phase1",
+                "summary": summary,
+                "runs": runs,
+            },
+        )
+        return 0
+
+    if args.action == "harvest":
+        urls = [u for u in (args.url or []) if str(u).strip()]
+        if not urls:
+            _emit(
+                out,
+                {
+                    "command": "deep-research",
+                    "action": "harvest",
+                    "error": "At least one --url is required",
+                },
+            )
+            return 2
+        pairs = [
+            (
+                DeepResearchJob(
+                    job_id=f"HARVEST-{idx}",
+                    title=f"Harvest {idx}",
+                    prompt="",
+                    output_path=Path(f"harvest_{idx}.md"),
+                ),
+                url,
+            )
+            for idx, url in enumerate(urls, start=1)
+        ]
+        try:
+            rep = runner.harvest_sweep(
+                pairs, reuse_tab=bool(args.reuse_tab), write_output=False
+            )
+        except StopBatchError as exc:
+            _emit(
+                out,
+                {
+                    "command": "deep-research",
+                    "action": "harvest",
+                    "halted_code": exc.code,
+                    "error": str(exc),
+                },
+            )
+            return 2
+        _emit(out, {"command": "deep-research", "action": "harvest", **rep})
+        return 0
+
+    if args.jobs_json is None or not args.jobs_json.is_file():
+        _emit(
+            out,
+            {
+                "command": "deep-research",
+                "action": "batch",
+                "error": "--jobs-json pointing to a valid JSON list is required",
+            },
+        )
+        return 2
+    raw_jobs = json.loads(args.jobs_json.read_text(encoding="utf-8"))
+    jobs = [
+        DeepResearchJob(
+            job_id=str(item["job_id"]),
+            title=str(item.get("title") or item["job_id"]),
+            prompt=str(item["prompt"]),
+            output_path=Path(item["output_path"]),
+            metadata=dict(item.get("metadata") or {}),
+        )
+        for item in raw_jobs
+    ]
+    rep = runner.run_batch(
+        jobs,
+        manifest_path=args.manifest,
+        force=bool(args.force),
+        sweep_interval_s=float(args.sweep_interval),
+    )
+    _emit(out, {"command": "deep-research", "action": "batch", **rep})
+    return 2 if rep.get("halted_reason") else 0
+
+
+def _handle_worker(args: argparse.Namespace, *, out: TextIO) -> int:
+    if args.action == "profiles":
+        _emit(out, {"command": "worker", "action": "profiles", "profiles": profiles_summary_dict()})
+        return 0
+
+    if args.action == "prompt":
+        if args.profile:
+            prof = get_worker_profile(str(args.profile), needs_mcp=bool(args.needs_mcp))
+        elif args.model:
+            prof = select_profile_for_model(str(args.model), needs_mcp=bool(args.needs_mcp))
+        else:
+            _emit(
+                out,
+                {
+                    "command": "worker",
+                    "action": "prompt",
+                    "error": "--profile or --model is required",
+                },
+            )
+            return 2
+        _emit(
+            out,
+            {
+                "command": "worker",
+                "action": "prompt",
+                "name": prof.name,
+                "target_tier": prof.target_tier,
+                "enable_mcp_tools": prof.enable_mcp_tools,
+                "include_passive_meter": prof.include_passive_meter,
+                "prompt_word_count": len(prof.system_prompt.split()),
+                "system_prompt": prof.system_prompt,
+            },
+        )
+        return 0
+
+    if args.action == "meter":
+        if args.transcript is None or not args.transcript.is_file():
+            _emit(
+                out,
+                {
+                    "command": "worker",
+                    "action": "meter",
+                    "error": "--transcript pointing to an existing transcript.jsonl is required",
+                },
+            )
+            return 2
+        snap = compute_transcript_meter(
+            args.transcript,
+            model_key=args.model,
+            rate_card=str(args.rate_card),
+            context_window_tokens=int(args.context_window),
+        )
+        _emit(
+            out,
+            {
+                "command": "worker",
+                "action": "meter",
+                "meter_line": format_passive_meter_line(snap),
+                "snapshot": snap.to_dict(),
+            },
+        )
+        return 0
+
+    if args.log_file is None or not args.log_file.is_file():
+        _emit(
+            out,
+            {
+                "command": "worker",
+                "action": "truncate-log",
+                "error": "--log-file pointing to an existing file is required",
+            },
+        )
+        return 2
+    raw = args.log_file.read_text(encoding="utf-8", errors="replace")
+    dest = args.out_log or args.log_file
+    truncated = middle_truncate_log(raw, max_chars=int(args.max_chars), log_path=dest)
+    _emit(
+        out,
+        {
+            "command": "worker",
+            "action": "truncate-log",
+            "original_chars": len(raw),
+            "truncated_chars": len(truncated),
+            "log_path": str(dest),
+            "content": truncated,
+        },
+    )
+    return 0
+
+
 def main(
     argv: list[str] | None = None,
     *,
@@ -733,6 +1333,8 @@ def main(
     browser_launcher: BrowserLauncherPort | None = None,
     clock: ClockPort | None = None,
     cdp_client: CdpRpcClientPort | None = None,
+    colab_api: Any | None = None,
+    http_client: Any | None = None,
 ) -> int:
     """Entrypoint for pentagem-cli."""
     out = stdout or sys.stdout
@@ -765,11 +1367,28 @@ def main(
     if args.command == "quota":
         return _handle_quota(args, clock=clk, out=out)
 
+    if args.command == "colab":
+        return _handle_colab(
+            args,
+            dpapi=dpapi,
+            clock=clk,
+            out=out,
+            cdp_client=cdp_client,
+            colab_api=colab_api,
+            http_client=http_client,
+        )
+
     if args.command == "airgap":
         return _handle_airgap(args, dpapi=dpapi, clock=clk, out=out)
 
     if args.command == "nightly":
         return _handle_nightly(args, dpapi=dpapi, clock=clk, out=out)
+
+    if args.command == "deep-research":
+        return _handle_deep_research(args, out=out, cdp_client=cdp_client)
+
+    if args.command == "worker":
+        return _handle_worker(args, out=out)
 
     mgr = CutoverManager(plugin_source=Path(__file__).resolve().parents[1] / "plugin")
     if args.sync_bridges:

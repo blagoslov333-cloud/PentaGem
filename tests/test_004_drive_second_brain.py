@@ -2,19 +2,34 @@
 
 from __future__ import annotations
 
+import os
+import sqlite3
+import warnings
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from pentagem.cas import NvmeCasStore, TtlClass
 from pentagem.dlp import DlpScanner
 from pentagem.dpapi import DpapiSecretStore
 from pentagem.drive_adapter import DriveHttpPort, TriZoneDriveAdapter, ZoneBoundaryError
 from pentagem.oauth import GooglePkceAuthManager, OAuthTokenRecord
-from pentagem.second_brain import SecondBrainIndexer, SecondBrainMirror
+from pentagem.second_brain import (
+    MIN_SAFE_SQLITE_VERSION,
+    SecondBrainIndexer,
+    SecondBrainMirror,
+    check_sqlite_version,
+    sanitize_fts5_query,
+)
+
+settings.register_profile("dev", max_examples=25, deadline=None)
+settings.register_profile("ci", max_examples=100, deadline=None)
+settings.load_profile("ci" if os.environ.get("CI") else "dev")
 
 
 class _FakeClock:
@@ -162,10 +177,7 @@ def test_second_brain_chunking_respects_word_and_utf8_caps(tmp_path: Path) -> No
     vault.mkdir()
     # Create 3 notes with multiple paragraphs and a fenced code block
     note1 = (
-        "# Note 1\n\n"
-        + ("word " * 120)
-        + "\n\n```python\nx = 1\ny = 2\n```\n\n"
-        + ("tail " * 60)
+        "# Note 1\n\n" + ("word " * 120) + "\n\n```python\nx = 1\ny = 2\n```\n\n" + ("tail " * 60)
     )
     note2 = "# Note 2\n\n" + ("alpha " * 150)
     note3 = "# Note 3\n\n" + ("beta " * 150)
@@ -211,3 +223,104 @@ def test_second_brain_excludes_obsidian_churn_and_trash(tmp_path: Path) -> None:
     assert mirror_report.copied == ("valid.md",)
     assert not (mirror_root / ".obsidian" / "workspace.json").exists()
     assert not (mirror_root / ".trash" / "deleted.md").exists()
+
+
+def test_second_brain_pragmas_normal_sync_busy_timeout_and_foreign_keys(tmp_path: Path) -> None:
+    indexer = SecondBrainIndexer(tmp_path / "pragmas.sqlite")
+    try:
+        conn = indexer._conn  # noqa: SLF001
+        assert conn.execute("PRAGMA journal_mode;").fetchone()[0].lower() == "wal"
+        assert conn.execute("PRAGMA synchronous;").fetchone()[0] == 1  # NORMAL (never OFF)
+        assert conn.execute("PRAGMA busy_timeout;").fetchone()[0] == 5000
+        assert conn.execute("PRAGMA foreign_keys;").fetchone()[0] == 1
+    finally:
+        indexer.close()
+
+
+def test_second_brain_sqlite_version_guard_and_advisory(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert MIN_SAFE_SQLITE_VERSION == (3, 55, 0)
+
+    safe_status = check_sqlite_version((3, 55, 0))
+    assert safe_status.is_safe is True
+    assert safe_status.advisory == ""
+
+    old_status = check_sqlite_version((3, 49, 1))
+    assert old_status.is_safe is False
+    assert "3.55.0" in old_status.advisory
+    assert "APSW" in old_status.advisory
+
+    monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 49, 1))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        indexer = SecondBrainIndexer(tmp_path / "warn.sqlite")
+        indexer.close()
+    assert any(issubclass(w.category, RuntimeWarning) and "APSW" in str(w.message) for w in caught)
+
+    with pytest.raises(RuntimeError, match="3.55.0"):
+        SecondBrainIndexer(tmp_path / "strict.sqlite", require_safe_sqlite=True)
+
+    monkeypatch.setattr(sqlite3, "sqlite_version_info", (3, 55, 0))
+    ok_indexer = SecondBrainIndexer(tmp_path / "ok.sqlite", require_safe_sqlite=True)
+    try:
+        assert ok_indexer.sqlite_version_status.is_safe is True
+    finally:
+        ok_indexer.close()
+
+
+def test_second_brain_fts5_search_and_adversarial_queries(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "alpha.md").write_text(
+        "# Alpha\n\nC++ pointers and SQLite WAL safety.\n",
+        encoding="utf-8",
+    )
+    (vault / "beta.md").write_text(
+        "# Beta\n\nБългарски тест за FTS5 санитизация.\n",
+        encoding="utf-8",
+    )
+
+    indexer = SecondBrainIndexer(tmp_path / "fts.sqlite")
+    try:
+        indexer.refresh_index(vault)
+        assert indexer.search_notes("SQLite WAL") == ["alpha.md"]
+        assert indexer.search_notes("Български санитизация") == ["beta.md"]
+
+        adversarial = [
+            'C++ "',
+            '""',
+            "((()))",
+            "NOT OR AND NEAR/3",
+            "rel_path:alpha -beta ^gamma *",
+            '\x00"unclosed quote',
+            'Български (тест) "C#"',
+            "--- *** ::: {{{ }}}",
+        ]
+        for raw in adversarial:
+            sanitized = sanitize_fts5_query(raw)
+            assert isinstance(sanitized, str)
+            res = indexer.search_notes(raw)
+            assert isinstance(res, list)
+    finally:
+        indexer.close()
+
+
+def test_second_brain_fts5_hypothesis_fuzz_zero_syntax_errors(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "doc.md").write_text("# Fuzz Doc\n\nHello C++ SQLite FTS5 world.\n", encoding="utf-8")
+
+    indexer = SecondBrainIndexer(tmp_path / "fuzz.sqlite")
+    indexer.refresh_index(vault)
+    try:
+
+        @given(raw_query=st.text(max_size=200))
+        def _check_query(raw_query: str) -> None:
+            hits = indexer.search_notes(raw_query)
+            assert isinstance(hits, list)
+
+        _check_query()
+    finally:
+        indexer.close()

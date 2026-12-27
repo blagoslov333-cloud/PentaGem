@@ -745,3 +745,49 @@ def test_cdp_client_auto_starts_recovery_on_eof_and_studio_dialog_progression() 
     ).generate_and_extract("nb-9", "reports", None)
     assert studio_out is not None
     assert studio_out["content"] == b"Briefing report ready"
+
+
+def test_cli_cdp_status_probes_live_pipe_without_pid_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """pid file missing + pipe alive -> running:true; pipe dead -> running:false."""
+
+    class _AlivePipeClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def call(
+            self, method: str, params: Mapping[str, Any], timeout_sec: float = 30.0
+        ) -> dict[str, Any]:
+            _ = (params, timeout_sec)
+            assert method == "health"
+            return {"alive": True, "pid": 23388, "tcp_ports_open": 0, "active_tabs": 0}
+
+    class _DeadPipeClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def call(
+            self, method: str, params: Mapping[str, Any], timeout_sec: float = 30.0
+        ) -> dict[str, Any]:
+            _ = (method, params, timeout_sec)
+            raise CdpSupervisorUnavailableError("pipe dead")
+
+    monkeypatch.setattr(cli, "Win32CdpPipeClient", _AlivePipeClient)
+    out_alive = io.StringIO()
+    rc_alive = cli.main(["cdp", "status", "--state-dir", str(tmp_path)], stdout=out_alive)
+    assert rc_alive == 0
+    alive_json = json.loads(out_alive.getvalue())
+    assert alive_json["running"] is True
+    assert alive_json["chrome_alive"] is True
+    assert alive_json["chrome_pid"] == 23388
+    assert alive_json["tcp_ports_open"] == 0
+
+    monkeypatch.setattr(cli, "Win32CdpPipeClient", _DeadPipeClient)
+    out_dead = io.StringIO()
+    rc_dead = cli.main(["cdp", "status", "--state-dir", str(tmp_path)], stdout=out_dead)
+    assert rc_dead == 0
+    dead_json = json.loads(out_dead.getvalue())
+    assert dead_json["running"] is False
+    assert dead_json["chrome_alive"] is False
+

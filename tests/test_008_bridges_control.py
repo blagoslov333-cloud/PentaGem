@@ -283,3 +283,8 @@ def test_control_service_double_grill_gates_and_zero_llm_macros(tmp_path: Path) 
         assert r.status == "ok"
         assert r.model_calls == 0
         assert r.zero_paid_api_cost is True
+
+    health = ctrl.handle(action="daemon_health", workspace_root=tmp_path)
+    assert isinstance(health.metadata["sqlite_version"], str)
+    assert isinstance(health.metadata["sqlite_fts5_safe"], bool)
+    assert isinstance(health.metadata["sqlite_advisory"], str)

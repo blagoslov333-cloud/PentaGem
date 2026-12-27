@@ -13,6 +13,12 @@ from typing import Any, Protocol
 SW_SHOWMINNOACTIVE = 7
 STARTF_USESHOWWINDOW = 0x00000001
 ERROR_PIPE_BUSY = 231
+WINDOWS_ANTI_OCCLUSION_ARGS: tuple[str, ...] = (
+    "--disable-features=CalculateNativeWinOcclusion,BackForwardCache,MediaRouter",
+    "--disable-background-timer-throttling",
+    "--disable-renderer-backgrounding",
+    "--disable-backgrounding-occluded-windows",
+)
 _UCRT_PIPE_FLAGS = (0x41, 0x41, 0x41, 0x09, 0x09)
 _SID_RE = re.compile(r"^S-1-\d+(?:-\d+)+$")
 _FORBIDDEN_ACE_RE = re.compile(r";(WD|BU)\)")
@@ -234,7 +240,7 @@ class CdpSupervisor:
             "--remote-debugging-pipe",
             "--no-first-run",
             "--no-default-browser-check",
-            "--disable-background-timer-throttling",
+            *WINDOWS_ANTI_OCCLUSION_ARGS,
         ]
         if self._pid is None or not self._process_port.is_alive(self._pid):
             reserved2 = build_ucrt_reserved2(*self._pipe_handles)

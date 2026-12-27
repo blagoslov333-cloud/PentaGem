@@ -4,12 +4,68 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import sqlite3
 import time
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+
+MIN_SAFE_SQLITE_VERSION: tuple[int, int, int] = (3, 55, 0)
+_DEFAULT_BUSY_TIMEOUT_MS = 5000
+_FTS_TOKEN_RE = re.compile(r"[^\W_]+", flags=re.UNICODE)
+
+
+@dataclass(frozen=True, slots=True)
+class SqliteVersionStatus:
+    """Result of validating runtime SQLite against the minimum safe FTS5 version."""
+
+    version: str
+    version_info: tuple[int, int, int]
+    min_required: tuple[int, int, int]
+    is_safe: bool
+    advisory: str
+
+
+def check_sqlite_version(
+    version_info: tuple[int, int, int] | None = None,
+) -> SqliteVersionStatus:
+    """Check whether runtime SQLite meets the >= 3.55.0 FTS5 safety baseline."""
+    raw_info = sqlite3.sqlite_version_info if version_info is None else version_info
+    normalized = (int(raw_info[0]), int(raw_info[1]), int(raw_info[2]))
+    version_str = f"{normalized[0]}.{normalized[1]}.{normalized[2]}"
+    is_safe = normalized >= MIN_SAFE_SQLITE_VERSION
+    if is_safe:
+        advisory = ""
+    else:
+        min_str = ".".join(str(part) for part in MIN_SAFE_SQLITE_VERSION)
+        advisory = (
+            f"SQLite {version_str} is below minimum safe FTS5 version {min_str} "
+            "(CVE-2026-119374 fts5DoSecureDelete overflow in <3.54.0 and "
+            "sqlite3Fts5ExprAnd memory leak in <3.55.0). "
+            "Upgrade Python/SQLite or use APSW bundled with SQLite >= 3.55.0."
+        )
+    return SqliteVersionStatus(
+        version=version_str,
+        version_info=normalized,
+        min_required=MIN_SAFE_SQLITE_VERSION,
+        is_safe=is_safe,
+        advisory=advisory,
+    )
+
+
+def sanitize_fts5_query(raw_query: str, *, max_tokens: int = 32) -> str:
+    """Convert arbitrary untrusted Unicode text into a syntax-safe FTS5 MATCH query."""
+    if not raw_query or max_tokens <= 0:
+        return ""
+    cleaned = raw_query.encode("utf-8", errors="ignore").decode("utf-8")
+    cleaned = "".join(" " if ord(ch) < 32 else ch for ch in cleaned)
+    tokens = _FTS_TOKEN_RE.findall(cleaned)[:max_tokens]
+    if not tokens:
+        return ""
+    return " ".join(f'"{tok}"' for tok in tokens)
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,39 +113,80 @@ def _is_excluded_rel(rel_posix: str) -> bool:
     return False
 
 
-def _sha256_file(path: str) -> str:
-    h = hashlib.sha256()
+def _read_and_hash_file(path: str) -> tuple[str, str]:
     with open(path, "rb") as f:
-        while chunk := f.read(65536):
-            h.update(chunk)
-    return h.hexdigest()
+        raw = f.read()
+    digest = hashlib.sha256(raw).hexdigest()
+    return digest, raw.decode("utf-8", errors="replace")
 
 
 class SecondBrainIndexer:
-    """Incremental os.scandir + SQLite indexer and Context Pack compiler."""
+    """Incremental os.scandir + SQLite indexer, FTS5 search, and Context Pack compiler."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        *,
+        require_safe_sqlite: bool = False,
+        busy_timeout_ms: int = _DEFAULT_BUSY_TIMEOUT_MS,
+    ) -> None:
+        self.sqlite_version_status = check_sqlite_version()
+        if not self.sqlite_version_status.is_safe:
+            if require_safe_sqlite:
+                raise RuntimeError(self.sqlite_version_status.advisory)
+            warnings.warn(self.sqlite_version_status.advisory, RuntimeWarning, stacklevel=2)
+
         self._db_path = db_path
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(self._db_path))
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=OFF")
-        self._conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS notes (
-                rel_path TEXT PRIMARY KEY,
-                mtime_ns INTEGER NOT NULL,
-                size INTEGER NOT NULL,
-                sha256 TEXT NOT NULL
+        timeout_s = max(0.001, busy_timeout_ms / 1000.0)
+        self._conn = sqlite3.connect(str(self._db_path), timeout=timeout_s, autocommit=True)
+        self._conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)};")
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._conn.execute("PRAGMA foreign_keys=ON;")
+        self._conn.execute("BEGIN IMMEDIATE;")
+        try:
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS notes (
+                    rel_path TEXT PRIMARY KEY,
+                    mtime_ns INTEGER NOT NULL,
+                    size INTEGER NOT NULL,
+                    sha256 TEXT NOT NULL
+                )
+                """
             )
-            """
-        )
-        self._conn.commit()
+            self._conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts
+                USING fts5(rel_path, content, tokenize='unicode61')
+                """
+            )
+            self._conn.execute("COMMIT;")
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.execute("ROLLBACK;")
+            self._conn.close()
+            raise
         self._cache: dict[str, tuple[int, int]] | None = None
         self._pool = ThreadPoolExecutor(max_workers=8)
+        self._closed = False
+
+    def close(self) -> None:
+        """Close the SQLite connection and worker pool cleanly."""
+        if not self._closed:
+            self._closed = True
+            self._pool.shutdown(wait=True)
+            self._conn.close()
+
+    def __enter__(self) -> SecondBrainIndexer:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
 
     def refresh_index(self, vault_root: Path) -> IndexDeltaReport:
-        """Incrementally scan vault_root using os.scandir and update SQLite cache."""
+        """Incrementally scan vault_root using os.scandir and update SQLite + FTS5 cache."""
         t0 = time.perf_counter()
         if self._cache is None:
             self._cache = {
@@ -102,15 +199,15 @@ class SecondBrainIndexer:
         seen: set[str] = set()
         added: list[str] = []
         updated: list[str] = []
-        to_upsert: list[tuple[str, int, int, str]] = []
+        to_upsert: list[tuple[str, int, int, str, str]] = []
 
         def _scan_subtree(
             start_dir: str, start_rel: str
-        ) -> tuple[list[str], list[str], list[str], list[tuple[str, int, int, str]]]:
+        ) -> tuple[list[str], list[str], list[str], list[tuple[str, int, int, str, str]]]:
             local_seen: list[str] = []
             local_added: list[str] = []
             local_updated: list[str] = []
-            local_upsert: list[tuple[str, int, int, str]] = []
+            local_upsert: list[tuple[str, int, int, str, str]] = []
             stack: list[tuple[str, str]] = [(start_dir, start_rel)]
             while stack:
                 dir_path, rel_prefix = stack.pop()
@@ -129,13 +226,13 @@ class SecondBrainIndexer:
                             size = st.st_size
                             prev = existing_get(rel_posix)
                             if prev is None:
-                                digest = _sha256_file(entry.path)
+                                digest, content = _read_and_hash_file(entry.path)
                                 local_added.append(rel_posix)
-                                local_upsert.append((rel_posix, mtime_ns, size, digest))
+                                local_upsert.append((rel_posix, mtime_ns, size, digest, content))
                             elif prev[0] != mtime_ns or prev[1] != size:
-                                digest = _sha256_file(entry.path)
+                                digest, content = _read_and_hash_file(entry.path)
                                 local_updated.append(rel_posix)
-                                local_upsert.append((rel_posix, mtime_ns, size, digest))
+                                local_upsert.append((rel_posix, mtime_ns, size, digest, content))
                         elif entry.is_dir():
                             if name == ".trash":
                                 continue
@@ -155,14 +252,14 @@ class SecondBrainIndexer:
                     size = st.st_size
                     prev = existing_get(name)
                     if prev is None:
-                        digest = _sha256_file(entry.path)
+                        digest, content = _read_and_hash_file(entry.path)
                         added.append(name)
-                        to_upsert.append((name, mtime_ns, size, digest))
+                        to_upsert.append((name, mtime_ns, size, digest, content))
                         existing[name] = (mtime_ns, size)
                     elif prev[0] != mtime_ns or prev[1] != size:
-                        digest = _sha256_file(entry.path)
+                        digest, content = _read_and_hash_file(entry.path)
                         updated.append(name)
-                        to_upsert.append((name, mtime_ns, size, digest))
+                        to_upsert.append((name, mtime_ns, size, digest, content))
                         existing[name] = (mtime_ns, size)
                 elif entry.is_dir():
                     if name == ".trash":
@@ -177,7 +274,7 @@ class SecondBrainIndexer:
                 added.extend(l_added)
                 updated.extend(l_updated)
                 to_upsert.extend(l_upsert)
-                for rp, mtime_ns, size, _ in l_upsert:
+                for rp, mtime_ns, size, _, _ in l_upsert:
                     existing[rp] = (mtime_ns, size)
 
         deleted = [rp for rp in existing if rp not in seen]
@@ -185,9 +282,10 @@ class SecondBrainIndexer:
             del existing[rp]
 
         if to_upsert or deleted:
-            with self._conn:
-                if to_upsert:
-                    self._conn.executemany(
+            self._conn.execute("BEGIN IMMEDIATE;")
+            try:
+                for rp, mtime_ns, size, digest, content in to_upsert:
+                    row = self._conn.execute(
                         """
                         INSERT INTO notes (rel_path, mtime_ns, size, sha256)
                         VALUES (?, ?, ?, ?)
@@ -195,14 +293,30 @@ class SecondBrainIndexer:
                             mtime_ns=excluded.mtime_ns,
                             size=excluded.size,
                             sha256=excluded.sha256
+                        RETURNING rowid
                         """,
-                        to_upsert,
+                        (rp, mtime_ns, size, digest),
+                    ).fetchone()
+                    rowid = int(row[0])
+                    self._conn.execute("DELETE FROM notes_fts WHERE rowid = ?", (rowid,))
+                    self._conn.execute(
+                        "INSERT INTO notes_fts (rowid, rel_path, content) VALUES (?, ?, ?)",
+                        (rowid, rp, content),
                     )
-                if deleted:
-                    self._conn.executemany(
-                        "DELETE FROM notes WHERE rel_path = ?",
-                        [(rp,) for rp in deleted],
-                    )
+                for rp in deleted:
+                    row = self._conn.execute(
+                        "SELECT rowid FROM notes WHERE rel_path = ?",
+                        (rp,),
+                    ).fetchone()
+                    if row is not None:
+                        rowid = int(row[0])
+                        self._conn.execute("DELETE FROM notes_fts WHERE rowid = ?", (rowid,))
+                        self._conn.execute("DELETE FROM notes WHERE rowid = ?", (rowid,))
+                self._conn.execute("COMMIT;")
+            except BaseException:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK;")
+                raise
 
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return IndexDeltaReport(
@@ -212,6 +326,25 @@ class SecondBrainIndexer:
             total_indexed=len(seen),
             elapsed_ms=elapsed_ms,
         )
+
+    def search_notes(self, query: str, *, limit: int = 20) -> list[str]:
+        """Search indexed notes via sanitized FTS5 MATCH ordered by BM25 rank."""
+        if limit <= 0:
+            return []
+        safe_query = sanitize_fts5_query(query)
+        if not safe_query:
+            return []
+        rows = self._conn.execute(
+            """
+            SELECT rel_path
+            FROM notes_fts
+            WHERE notes_fts MATCH ?
+            ORDER BY bm25(notes_fts)
+            LIMIT ?
+            """,
+            (safe_query, int(limit)),
+        ).fetchall()
+        return [str(row[0]) for row in rows]
 
     def compile_context_packs(
         self,

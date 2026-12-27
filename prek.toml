@@ -1,0 +1,48 @@
+# Configuration file for `prek` (Rust pre-commit drop-in).
+# Run via: `uv run prek run --all-files`
+#:schema https://www.schemastore.org/prek.json
+
+[[repos]]
+repo = "local"
+
+[[repos.hooks]]
+id = "ruff-check"
+name = "ruff check --fix"
+entry = "ruff check --fix"
+language = "system"
+types = ["python"]
+exclude = "^spikes/"
+pass_filenames = true
+
+[[repos.hooks]]
+id = "ruff-format"
+name = "ruff format"
+entry = "ruff format"
+language = "system"
+types = ["python"]
+exclude = "^spikes/"
+pass_filenames = true
+
+[[repos.hooks]]
+id = "ty-check"
+name = "ty check"
+entry = "ty check"
+language = "system"
+types = ["python"]
+pass_filenames = false
+
+[[repos.hooks]]
+id = "tach-check"
+name = "tach check --dependencies --interfaces --exact"
+entry = "tach check --dependencies --interfaces --exact"
+language = "system"
+types = ["python"]
+pass_filenames = false
+
+[[repos.hooks]]
+id = "pvq-invariants-lock"
+name = "PVQ .formal/invariants.lock & Triad specs"
+entry = "python scripts/verify_pvq_invariants.py"
+language = "system"
+pass_filenames = false
+always_run = true

@@ -17,6 +17,8 @@ _FORBIDDEN_OAUTH_MARKERS = (
     "authorization",
     "bearer",
     "drive.file",
+    "drive.mount(",
+    "google.colab.auth",
     "ya29.",
     "gs://",
     "oauth_token",

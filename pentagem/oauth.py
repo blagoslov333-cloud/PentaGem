@@ -126,7 +126,7 @@ class GooglePkceAuthManager:
         if not quota_project.strip():
             raise AuthRequiredError(
                 "AUTH_REQUIRED: X-Goog-User-Project quota_project is required; "
-                "run `pentagem-cli auth login --quota-project <project-id>`."
+                "run `pentagem-cli auth google --quota-project <project-id> --interactive`."
             )
 
         form: dict[str, str] = {
@@ -146,7 +146,7 @@ class GooglePkceAuthManager:
             detail = f" ({err_code}: {err_desc})" if err_code or err_desc else ""
             raise AuthRequiredError(
                 f"AUTH_REQUIRED: OAuth code exchange failed{detail}; "
-                "run `pentagem-cli auth login`."
+                "run `pentagem-cli auth google --interactive --reuse-existing`."
             )
 
         expires_in = int(body.get("expires_in", 3600))  # type: ignore[arg-type]
@@ -169,14 +169,14 @@ class GooglePkceAuthManager:
         if not record.quota_project:
             raise AuthRequiredError(
                 "AUTH_REQUIRED: Missing X-Goog-User-Project; "
-                "run `pentagem-cli auth login --quota-project <project-id>`."
+                "run `pentagem-cli auth google --quota-project <project-id> --interactive`."
             )
 
         missing = [scope for scope in required_scopes if scope not in record.scopes]
         if missing:
             raise AuthRequiredError(
                 f"AUTH_REQUIRED: Missing required OAuth scopes {missing}; "
-                "run `pentagem-cli auth login`."
+                "run `pentagem-cli auth google --interactive --reuse-existing`."
             )
 
         if self._clock.now_utc() >= record.expires_at_utc - timedelta(seconds=60):
@@ -203,7 +203,8 @@ class GooglePkceAuthManager:
             err_desc = body.get("error_description")
             detail = f" ({err_code}: {err_desc})" if err_code or err_desc else ""
             raise AuthRequiredError(
-                f"AUTH_REQUIRED: OAuth refresh failed{detail}; run `pentagem-cli auth login`."
+                f"AUTH_REQUIRED: OAuth refresh failed{detail}; "
+                "run `pentagem-cli auth google --interactive --reuse-existing`."
             )
 
         expires_in = int(body.get("expires_in", 3600))  # type: ignore[arg-type]
@@ -237,7 +238,7 @@ class GooglePkceAuthManager:
         if not self._token_path.exists():
             raise AuthRequiredError(
                 "AUTH_REQUIRED: No DPAPI-sealed OAuth token found; "
-                "run `pentagem-cli auth login`."
+                "run `pentagem-cli auth google --interactive --reuse-existing`."
             )
         try:
             raw = self._secret_store.unseal_from_file(
@@ -256,5 +257,5 @@ class GooglePkceAuthManager:
         except (SecretTamperError, KeyError, ValueError, json.JSONDecodeError) as exc:
             raise AuthRequiredError(
                 "AUTH_REQUIRED: Stored OAuth token is unreadable or tampered; "
-                "run `pentagem-cli auth login`."
+                "run `pentagem-cli auth google --interactive --reuse-existing`."
             ) from exc

@@ -1,0 +1,369 @@
+# Tach static architecture boundaries for PentaGem (AI^5).
+# Single root "." is strictly non-overlapping (avoids tach#962 overlapping-root
+# bugs such as ["src", "."]) while resolving `pentagem.*` first-party imports
+# correctly for this flat package layout. When Phase 3 moves packages under
+# `packages/*/src`, update `source_roots` to disjoint package roots.
+source_roots = ["."]
+exact = true
+root_module = "forbid"
+exclude = [
+    ".venv",
+    "docs",
+    "issues",
+    "plugin",
+    "scripts",
+    "specs",
+    "spikes",
+]
+
+[[modules]]
+path = "pentagem"
+depends_on = []
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.ports"
+depends_on = []
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.envelopes"
+depends_on = []
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.dlp"
+depends_on = []
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.cdp_supervisor"
+depends_on = []
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.cutover"
+depends_on = []
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.plugin_bridge_sync"
+depends_on = []
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.second_brain"
+depends_on = []
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.worker_profiles"
+depends_on = []
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.wal_saga"
+depends_on = ["pentagem.ports"]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.dpapi"
+depends_on = ["pentagem.ports"]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.chrome_auth"
+depends_on = ["pentagem.ports"]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.cas"
+depends_on = ["pentagem.dlp", "pentagem.ports"]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.airgap"
+depends_on = ["pentagem.dpapi", "pentagem.ports"]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.oauth"
+depends_on = ["pentagem.dpapi", "pentagem.ports"]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.nightly_ticket"
+depends_on = ["pentagem.dpapi", "pentagem.ports"]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.download_demux"
+depends_on = ["pentagem.cas", "pentagem.ports"]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.proxy_stream"
+depends_on = ["pentagem.cas", "pentagem.ports"]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.asset_cache"
+depends_on = ["pentagem.cas", "pentagem.envelopes", "pentagem.ports"]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.attestation"
+depends_on = ["pentagem.airgap", "pentagem.ports"]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.drive_adapter"
+depends_on = ["pentagem.cas", "pentagem.oauth"]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.nightly_runner"
+depends_on = ["pentagem.dpapi", "pentagem.nightly_ticket"]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.quota_pacer"
+depends_on = ["pentagem.nightly_ticket", "pentagem.ports"]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.hooks"
+depends_on = ["pentagem.attestation", "pentagem.dpapi", "pentagem.ports"]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.adapters_rest"
+depends_on = ["pentagem.dpapi", "pentagem.oauth", "pentagem.ports", "pentagem.proxy_stream"]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.adapters_cdp"
+depends_on = ["pentagem.cdp_supervisor", "pentagem.mcp_pipe"]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.colab_quota"
+depends_on = ["pentagem.adapters_cdp", "pentagem.ports"]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.deep_research_batch"
+depends_on = ["pentagem.adapters_cdp"]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.gemini_app_bridge"
+depends_on = ["pentagem.asset_cache", "pentagem.attestation", "pentagem.cas", "pentagem.envelopes"]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.notebook_studio"
+depends_on = ["pentagem.asset_cache", "pentagem.attestation", "pentagem.cas", "pentagem.envelopes"]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.notebook_sync"
+depends_on = ["pentagem.asset_cache", "pentagem.attestation", "pentagem.envelopes"]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.colab_compute"
+depends_on = [
+    "pentagem.cas",
+    "pentagem.colab_quota",
+    "pentagem.envelopes",
+    "pentagem.ports",
+    "pentagem.proxy_stream",
+    "pentagem.quota_pacer",
+    "pentagem.wal_saga",
+]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.control_service"
+depends_on = [
+    "pentagem.airgap",
+    "pentagem.attestation",
+    "pentagem.nightly_ticket",
+    "pentagem.quota_pacer",
+    "pentagem.second_brain",
+    "pentagem.wal_saga",
+]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.mcp_pipe"
+depends_on = [
+    "pentagem.adapters_cdp",
+    "pentagem.adapters_rest",
+    "pentagem.airgap",
+    "pentagem.asset_cache",
+    "pentagem.attestation",
+    "pentagem.cas",
+    "pentagem.cdp_supervisor",
+    "pentagem.colab_compute",
+    "pentagem.control_service",
+    "pentagem.dpapi",
+    "pentagem.envelopes",
+    "pentagem.gemini_app_bridge",
+    "pentagem.hooks",
+    "pentagem.nightly_ticket",
+    "pentagem.notebook_studio",
+    "pentagem.notebook_sync",
+    "pentagem.oauth",
+    "pentagem.ports",
+    "pentagem.quota_pacer",
+    "pentagem.wal_saga",
+]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.mcp_proxy"
+depends_on = ["pentagem.mcp_pipe"]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "pentagem.cli"
+depends_on = [
+    "pentagem.adapters_cdp",
+    "pentagem.adapters_rest",
+    "pentagem.airgap",
+    "pentagem.cas",
+    "pentagem.chrome_auth",
+    "pentagem.colab_compute",
+    "pentagem.colab_quota",
+    "pentagem.cutover",
+    "pentagem.deep_research_batch",
+    "pentagem.dpapi",
+    "pentagem.mcp_pipe",
+    "pentagem.nightly_runner",
+    "pentagem.nightly_ticket",
+    "pentagem.oauth",
+    "pentagem.plugin_bridge_sync",
+    "pentagem.ports",
+    "pentagem.quota_pacer",
+    "pentagem.wal_saga",
+    "pentagem.worker_profiles",
+]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[modules]]
+path = "tests"
+depends_on = [
+    "pentagem.adapters_cdp",
+    "pentagem.adapters_rest",
+    "pentagem.airgap",
+    "pentagem.asset_cache",
+    "pentagem.attestation",
+    "pentagem.cas",
+    "pentagem.cdp_supervisor",
+    "pentagem.chrome_auth",
+    "pentagem.cli",
+    "pentagem.colab_compute",
+    "pentagem.colab_quota",
+    "pentagem.control_service",
+    "pentagem.cutover",
+    "pentagem.deep_research_batch",
+    "pentagem.dlp",
+    "pentagem.download_demux",
+    "pentagem.dpapi",
+    "pentagem.drive_adapter",
+    "pentagem.envelopes",
+    "pentagem.gemini_app_bridge",
+    "pentagem.hooks",
+    "pentagem.mcp_pipe",
+    "pentagem.mcp_proxy",
+    "pentagem.nightly_runner",
+    "pentagem.nightly_ticket",
+    "pentagem.notebook_studio",
+    "pentagem.notebook_sync",
+    "pentagem.oauth",
+    "pentagem.plugin_bridge_sync",
+    "pentagem.proxy_stream",
+    "pentagem.quota_pacer",
+    "pentagem.second_brain",
+    "pentagem.wal_saga",
+    "pentagem.worker_profiles",
+]
+cannot_depend_on_external = ["trigem", "colab_mcp", "litellm"]
+
+[[interfaces]]
+expose = [
+    "BrowserLauncherPort",
+    "ClockPort",
+    "DpapiBackendPort",
+    "OAuthHttpPort",
+]
+from = ["pentagem.ports"]
+
+[[interfaces]]
+expose = [
+    "GateLockError",
+    "GateState",
+    "JobRecord",
+    "JobState",
+    "SCHEMA_VERSION",
+    "WalSagaStore",
+]
+from = ["pentagem.wal_saga"]
+
+[[interfaces]]
+expose = [
+    "ContextPackChunk",
+    "IndexDeltaReport",
+    "MIN_SAFE_SQLITE_VERSION",
+    "MirrorReport",
+    "SecondBrainIndexer",
+    "SecondBrainMirror",
+    "SqliteVersionStatus",
+    "check_sqlite_version",
+    "sanitize_fts5_query",
+]
+from = ["pentagem.second_brain"]
+
+[[interfaces]]
+expose = [
+    "AutoQuotaPacer",
+    "QuotaDecision",
+    "QuotaEnvelope",
+    "SCHEMA_VERSION",
+]
+from = ["pentagem.quota_pacer"]
+
+[[interfaces]]
+expose = [
+    "CdpSupervisor",
+    "CdpTransportPort",
+    "NamedPipeMultiplexClient",
+    "NamedPipeServerPool",
+    "STARTF_USESHOWWINDOW",
+    "SW_SHOWMINNOACTIVE",
+    "WINDOWS_ANTI_OCCLUSION_ARGS",
+    "Win32ProcessPort",
+    "build_current_user_sddl",
+    "build_ucrt_reserved2",
+]
+from = ["pentagem.cdp_supervisor"]
+
+[[interfaces]]
+expose = [
+    "AirgapBlockedError",
+    "AttestationError",
+    "CloudSurface",
+    "ContextAttestationVerifier",
+    "TrustedContext",
+    "sign_trusted_context",
+]
+from = ["pentagem.attestation"]
+
+[[interfaces]]
+expose = [
+    "BatchJobSpec",
+    "ColabComputeService",
+]
+from = ["pentagem.colab_compute"]

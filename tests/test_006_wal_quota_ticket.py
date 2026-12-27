@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -10,8 +13,9 @@ import pytest
 
 from pentagem.dpapi import DpapiSecretStore
 from pentagem.nightly_ticket import NightlyTicketManager, NightlyTicketTamperError
+from pentagem.quota_pacer import SCHEMA_VERSION as QUOTA_SCHEMA_VERSION
 from pentagem.quota_pacer import AutoQuotaPacer
-from pentagem.wal_saga import GateLockError, JobState, WalSagaStore
+from pentagem.wal_saga import SCHEMA_VERSION, GateLockError, JobState, WalSagaStore
 
 
 class FakeDpapiBackend:
@@ -211,3 +215,186 @@ def test_nightly_ticket_sign_and_tamper_rejection(tmp_path: Path) -> None:
     )
     with pytest.raises(NightlyTicketTamperError):
         mgr.verify_queue(queue_path)
+
+
+def test_wal_saga_autocommit_pragmas_and_user_version(tmp_path: Path) -> None:
+    db_path = tmp_path / "saga_pragmas.db"
+    store = WalSagaStore(db_path=db_path, clock=FakeClock())
+
+    with contextlib.closing(store._connect()) as conn:  # noqa: SLF001
+        assert conn.autocommit is True
+        assert conn.execute("PRAGMA journal_mode;").fetchone()[0].lower() == "wal"
+        assert conn.execute("PRAGMA busy_timeout;").fetchone()[0] == 5000
+        assert conn.execute("PRAGMA synchronous;").fetchone()[0] == 1  # NORMAL
+        assert conn.execute("PRAGMA foreign_keys;").fetchone()[0] == 1
+        assert conn.execute("PRAGMA temp_store;").fetchone()[0] == 2  # MEMORY
+        assert conn.execute("PRAGMA cache_size;").fetchone()[0] == -64000
+        assert conn.execute("PRAGMA mmap_size;").fetchone()[0] == 268435456
+        assert conn.execute("PRAGMA user_version;").fetchone()[0] == SCHEMA_VERSION
+        assert SCHEMA_VERSION >= 1
+
+
+def test_wal_saga_6_worker_concurrent_claim_stress(tmp_path: Path) -> None:
+    db_path = tmp_path / "saga_stress.db"
+    clock = FakeClock()
+    store = WalSagaStore(db_path=db_path, clock=clock)
+
+    total_jobs = 180
+    for idx in range(total_jobs):
+        store.create_job(
+            job_id=f"job-{idx:04d}",
+            kind="distill",
+            slug=f"slug-{idx % 7}",
+            workspace_root=tmp_path,
+            payload={"seq": idx},
+        )
+
+    errors: list[BaseException] = []
+
+    def _worker(worker_idx: int) -> list[str]:
+        worker_store = WalSagaStore(db_path=db_path, clock=clock)
+        claimed: list[str] = []
+        while True:
+            try:
+                job = worker_store.claim_next_pending_job(kind="distill")
+            except BaseException as exc:  # pragma: no cover - asserted empty below
+                errors.append(exc)
+                break
+            if job is None:
+                break
+            claimed.append(job.job_id)
+            try:
+                worker_store.transition_job(
+                    job.job_id,
+                    JobState.COMPLETED,
+                    {"worker": worker_idx},
+                )
+            except BaseException as exc:  # pragma: no cover - asserted empty below
+                errors.append(exc)
+                break
+        return claimed
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [pool.submit(_worker, w) for w in range(6)]
+        per_worker = [f.result() for f in futures]
+
+    assert errors == [], f"Unexpected SQLite errors under 6-worker contention: {errors!r}"
+    all_claimed = [jid for batch in per_worker for jid in batch]
+    assert len(all_claimed) == total_jobs
+    assert len(set(all_claimed)) == total_jobs
+
+    for idx in range(total_jobs):
+        rec = store.get_job(f"job-{idx:04d}")
+        assert rec is not None
+        assert rec.state == JobState.COMPLETED
+
+
+def test_wal_saga_operational_error_logs_sqlite_errorname(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    db_path = tmp_path / "saga_locked.db"
+    store = WalSagaStore(db_path=db_path, clock=FakeClock())
+    store.create_job(
+        job_id="job-lock",
+        kind="distill",
+        slug="alpha",
+        workspace_root=tmp_path,
+        payload={},
+    )
+
+    # Hold an exclusive write lock on a separate connection with a short timeout on the store
+    blocker = sqlite3.connect(db_path, autocommit=True)
+    try:
+        blocker.execute("BEGIN EXCLUSIVE;")
+        store._busy_timeout_ms = 1  # noqa: SLF001
+        with (
+            caplog.at_level(logging.ERROR, logger="pentagem.wal_saga"),
+            pytest.raises(sqlite3.OperationalError),
+        ):
+            store.transition_job("job-lock", JobState.RUNNING)
+    finally:
+        blocker.execute("ROLLBACK;")
+        blocker.close()
+
+    assert any("SQLITE_BUSY" in rec.message for rec in caplog.records)
+
+
+def test_quota_pacer_autocommit_pragmas_and_user_version(tmp_path: Path) -> None:
+    db_path = tmp_path / "quota_pragmas.db"
+    pacer = AutoQuotaPacer(db_path=db_path, clock=FakeClock())
+
+    with contextlib.closing(pacer._connect()) as conn:  # noqa: SLF001
+        assert conn.autocommit is True
+        assert conn.execute("PRAGMA journal_mode;").fetchone()[0].lower() == "wal"
+        assert conn.execute("PRAGMA busy_timeout;").fetchone()[0] == 5000
+        assert conn.execute("PRAGMA synchronous;").fetchone()[0] == 1  # NORMAL
+        assert conn.execute("PRAGMA foreign_keys;").fetchone()[0] == 1
+        assert conn.execute("PRAGMA temp_store;").fetchone()[0] == 2  # MEMORY
+        assert conn.execute("PRAGMA cache_size;").fetchone()[0] == -64000
+        assert conn.execute("PRAGMA mmap_size;").fetchone()[0] == 268435456
+        assert conn.execute("PRAGMA user_version;").fetchone()[0] == QUOTA_SCHEMA_VERSION
+        assert QUOTA_SCHEMA_VERSION >= 1
+
+
+def test_quota_pacer_6_worker_concurrent_token_replay_stress(tmp_path: Path) -> None:
+    db_path = tmp_path / "quota_stress.db"
+    clock = FakeClock()
+    pacer = AutoQuotaPacer(db_path=db_path, clock=clock)
+
+    rounds = 30
+    errors: list[BaseException] = []
+    allowed_per_round: list[int] = []
+
+    for idx in range(rounds):
+        op = f"deep_research_{idx}"
+        req_hash = f"hash-{idx}"
+        token = pacer.issue_confirmation_token(op, tmp_path, req_hash)
+
+        def _race(_worker: int, tok: str = token, o: str = op, rh: str = req_hash) -> bool:
+            worker_pacer = AutoQuotaPacer(db_path=db_path, clock=clock)
+            try:
+                decision = worker_pacer.check_and_reserve(
+                    operation=o,
+                    cost_cu=1.0,
+                    badge_state="PRO_ACTIVE",
+                    cwd=tmp_path,
+                    request_hash=rh,
+                    confirmation_token=tok,
+                )
+                return decision.allowed
+            except BaseException as exc:  # pragma: no cover - asserted empty below
+                errors.append(exc)
+                return False
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(_race, range(6)))
+        allowed_per_round.append(sum(1 for ok in results if ok))
+
+    assert errors == [], f"Unexpected SQLite errors under 6-worker token race: {errors!r}"
+    assert allowed_per_round == [1] * rounds
+    summary = pacer.summarize_telemetry(window_hours=24.0)
+    assert summary["event_count"] == rounds
+
+
+def test_quota_pacer_operational_error_logs_sqlite_errorname(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    db_path = tmp_path / "quota_locked.db"
+    pacer = AutoQuotaPacer(db_path=db_path, clock=FakeClock())
+
+    blocker = sqlite3.connect(db_path, autocommit=True)
+    try:
+        blocker.execute("BEGIN EXCLUSIVE;")
+        pacer._busy_timeout_ms = 1  # noqa: SLF001
+        with (
+            caplog.at_level(logging.ERROR, logger="pentagem.quota_pacer"),
+            pytest.raises(sqlite3.OperationalError),
+        ):
+            pacer.record_telemetry("colab:test", 1.0)
+    finally:
+        blocker.execute("ROLLBACK;")
+        blocker.close()
+
+    assert any("SQLITE_BUSY" in rec.message for rec in caplog.records)

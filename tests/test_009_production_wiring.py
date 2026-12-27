@@ -711,6 +711,94 @@ def test_oauth_desktop_client_secret_and_credentials_file_wiring(
     assert spy_http.calls[1]["client_secret"] == "sec-desk-123"
 
 
+def test_auth_google_reuse_existing_fills_secret_and_quota_project_without_leaking(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pentagem import cli
+    from pentagem.oauth import GooglePkceAuthManager
+
+    monkeypatch.delenv("PENTAGEM_OAUTH_CLIENT_ID", raising=False)
+    monkeypatch.delenv("PENTAGEM_QUOTA_PROJECT", raising=False)
+
+    class _SpyClock:
+        def __init__(self) -> None:
+            self.now = datetime(2026, 12, 13, 12, 0, tzinfo=UTC)
+
+        def now_utc(self) -> datetime:
+            return self.now
+
+    class _SpyOAuthHttp:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, str]] = []
+
+        def post_form(
+            self,
+            url: str,
+            data: Mapping[str, str],
+            headers: Mapping[str, str] | None = None,
+        ) -> tuple[int, Mapping[str, object]]:
+            _ = (url, headers)
+            self.calls.append(dict(data))
+            return 200, {
+                "access_token": f"ya29.tok-{len(self.calls)}",
+                "refresh_token": f"1//ref-{len(self.calls)}",
+                "expires_in": 3600,
+                "scope": " ".join(REQUIRED_GOOGLE_SCOPES),
+            }
+
+    clock = _SpyClock()
+    dpapi = DpapiSecretStore(backend=_FakeDpapiBackend())
+    spy_http = _SpyOAuthHttp()
+    token_path = tmp_path / "oauth_token.dpapi"
+
+    seed_mgr = GooglePkceAuthManager(
+        client_id="cid-desk",
+        http=spy_http,
+        secret_store=dpapi,
+        token_path=token_path,
+        clock=clock,
+        client_secret="sec-reused-999",
+    )
+    seed_mgr.exchange_code(
+        code="seed-code",
+        code_verifier="v" * 48,
+        redirect_uri="http://127.0.0.1:8765/callback",
+        quota_project="proj-reused-01",
+    )
+
+    out = io.StringIO()
+    stdin = io.StringIO("http://127.0.0.1:8765/callback?code=fresh-code&scope=all\n")
+    rc = cli.main(
+        [
+            "auth",
+            "google",
+            "--client-id",
+            "cid-desk",
+            "--interactive",
+            "--manual",
+            "--reuse-existing",
+            "--token-path",
+            str(token_path),
+        ],
+        stdout=out,
+        stdin=stdin,
+        secret_store=dpapi,
+        oauth_http=spy_http,
+        clock=clock,
+    )
+    assert rc == 0
+    stdout_text = out.getvalue()
+    assert "sec-reused-999" not in stdout_text
+    json_line = stdout_text.splitlines()[-1].split("Paste ?code= value: ", 1)[-1]
+    res = json.loads(json_line)
+    assert res["status"] == "sealed"
+    assert res["quota_project"] == "proj-reused-01"
+    assert spy_http.calls[1]["client_secret"] == "sec-reused-999"
+    assert spy_http.calls[1]["code"] == "fresh-code"
+    assert b"sec-reused-999" not in token_path.read_bytes()
+
+
 def test_pre_tool_use_antigravity_toolcall_wire_format_and_lazy_dpapi(tmp_path: Path) -> None:
     from pentagem import hooks
 
