@@ -7,6 +7,8 @@ import http.server
 import json
 import os
 import signal
+import socket
+import sqlite3
 import sys
 import threading
 import time
@@ -16,7 +18,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, TextIO
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlunparse
 
 from pentagem.adapters_cdp import (
     CDP_PIPE_NAME,
@@ -221,7 +223,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
     wait_p = sub.add_parser("wait")
     wait_p.add_argument("--job-id", required=True)
-    wait_p.add_argument("--wal-path", type=Path, default=Path("pentagem_wal.db"))
+    wait_p.add_argument(
+        "--wal-path",
+        type=Path,
+        default=Path.home() / ".pentagem" / "pentagem_wal.db",
+    )
     wait_p.add_argument("--timeout-s", type=float, default=30.0)
 
     cutover_p = sub.add_parser("cutover")
@@ -287,6 +293,25 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _lookup_colab_lease_state(wal_path: Path, job_id: str) -> dict[str, Any] | None:
+    if not wal_path.is_file():
+        return None
+    try:
+        conn = sqlite3.connect(wal_path, timeout=2.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute(
+                "SELECT job_id, runtime_id, tier, status, created_at "
+                "FROM colab_gpu_leases WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+
+
 def _handle_wait(job_id: str, wal_path: Path, timeout_s: float, out: TextIO) -> int:
     store = WalSagaStore(wal_path, clock=_SystemClock())
     done_event = threading.Event()
@@ -298,16 +323,41 @@ def _handle_wait(job_id: str, wal_path: Path, timeout_s: float, out: TextIO) -> 
         while not deadline.is_set():
             rec = store.get_job(job_id)
             if rec is not None and rec.state in _TERMINAL_OR_GATE_STATES:
-                _emit(
-                    out,
-                    {
-                        "job_id": rec.job_id,
-                        "state": rec.state.value,
-                        "error_code": getattr(rec, "error_code", None),
-                    },
-                )
+                payload = dict(rec.payload) if isinstance(rec.payload, dict) else {}
+                out_obj: dict[str, Any] = {
+                    "job_id": rec.job_id,
+                    "state": rec.state.value,
+                    "error_code": payload.get("error_code") or getattr(rec, "error_code", None),
+                }
+                for key in (
+                    "status",
+                    "cas_hash",
+                    "output_cas_hashes",
+                    "elapsed_sec",
+                    "estimated_cu_burned",
+                    "tier_used",
+                    "remediation",
+                    "error",
+                    "output",
+                ):
+                    if key in payload and payload[key] is not None:
+                        out_obj[key] = payload[key]
+                _emit(out, out_obj)
                 return 0 if rec.state == JobState.COMPLETED else 2
-            done_event.wait(0.01)
+            if rec is None:
+                lease = _lookup_colab_lease_state(wal_path, job_id)
+                if lease is not None and str(lease.get("status", "")).upper() == "RELEASED":
+                    _emit(
+                        out,
+                        {
+                            "job_id": job_id,
+                            "state": "RELEASED",
+                            "runtime_id": lease.get("runtime_id"),
+                            "tier": lease.get("tier"),
+                        },
+                    )
+                    return 0
+            done_event.wait(0.05)
     finally:
         timer.cancel()
 
@@ -335,6 +385,41 @@ def _extract_oauth_code(raw: str) -> str:
     return text
 
 
+def _is_loopback_port_available(host: str, port: int) -> bool:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        sock.bind((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def _resolve_interactive_redirect_uri(redirect_uri: str, out: TextIO) -> str:
+    parsed = urlparse(redirect_uri)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port or 8765
+    if host not in {"127.0.0.1", "localhost"}:
+        return redirect_uri
+    if _is_loopback_port_available(host, port):
+        return redirect_uri
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.bind((host, 0))
+        free_port = int(probe.getsockname()[1])
+    finally:
+        probe.close()
+    rebound = urlunparse(parsed._replace(netloc=f"{host}:{free_port}"))
+    out.write(
+        f"Note: {host}:{port} is already in use; switching OAuth callback to {rebound}\n"
+    )
+    out.flush()
+    return rebound
+
+
 def _receive_oauth_callback_code(
     redirect_uri: str,
     authorize_url: str,
@@ -348,7 +433,12 @@ def _receive_oauth_callback_code(
     captured: dict[str, str] = {}
 
     class _CallbackServer(http.server.HTTPServer):
-        allow_reuse_address = True
+        allow_reuse_address = False
+
+        def server_bind(self) -> None:
+            if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            super().server_bind()
 
     class _Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
@@ -503,7 +593,11 @@ def _handle_auth(
         )
         return 0
 
-    challenge = mgr.build_authorize_url(REQUIRED_GOOGLE_SCOPES, args.redirect_uri)
+    effective_redirect_uri = args.redirect_uri
+    if args.interactive and stdin is sys.stdin and not args.manual:
+        effective_redirect_uri = _resolve_interactive_redirect_uri(effective_redirect_uri, out)
+
+    challenge = mgr.build_authorize_url(REQUIRED_GOOGLE_SCOPES, effective_redirect_uri)
     if args.interactive:
         if not quota_project:
             _emit(
@@ -516,7 +610,7 @@ def _handle_auth(
             )
             return 2
         if stdin is sys.stdin and not args.manual:
-            code = _receive_oauth_callback_code(args.redirect_uri, challenge.authorize_url, out)
+            code = _receive_oauth_callback_code(effective_redirect_uri, challenge.authorize_url, out)
         else:
             out.write(f"Open in browser:\n{challenge.authorize_url}\nPaste ?code= value: ")
             out.flush()
@@ -534,7 +628,7 @@ def _handle_auth(
         rec = mgr.exchange_code(
             code=code,
             code_verifier=challenge.code_verifier,
-            redirect_uri=args.redirect_uri,
+            redirect_uri=effective_redirect_uri,
             quota_project=quota_project,
         )
         _emit(

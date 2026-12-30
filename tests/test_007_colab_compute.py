@@ -490,3 +490,129 @@ def test_fresh_access_token_fetched_for_delete_runtime_on_mid_run_expiry(tmp_pat
     assert res.status == "ok"
     assert seen_create_tokens == ["tok-expired"]
     assert seen_delete_tokens == ["tok-fresh"]
+
+
+def test_download_cas_output_falls_back_to_content_prefix_on_404() -> None:
+    """Colab Jupyter root '/' serves /content/<rel> at /api/contents/content/<rel>."""
+    import base64
+
+    import httpx
+
+    from pentagem.adapters_rest import HttpxColabApiAdapter
+
+    payload_bytes = b"celadon-mp4-bytes"
+    seen_paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_paths.append(request.url.path)
+        if request.url.path.endswith("/api/contents/bloodshot_out/a.mp4"):
+            return httpx.Response(404, json={"message": "Not found"})
+        if request.url.path.endswith("/api/contents/content/bloodshot_out/a.mp4"):
+            return httpx.Response(
+                200,
+                json={
+                    "type": "file",
+                    "format": "base64",
+                    "content": base64.b64encode(payload_bytes).decode("ascii"),
+                },
+            )
+        return httpx.Response(500)
+
+    adapter = HttpxColabApiAdapter(client=httpx.Client(transport=httpx.MockTransport(handler)))
+    got = adapter.download_cas_output(
+        runtime_id="rt-1",
+        proxy_url="https://proxy.example.com",
+        proxy_token="tok-proxy-1",
+        rel_path="bloodshot_out/a.mp4",
+    )
+    assert got == payload_bytes
+    assert seen_paths == [
+        "/api/contents/bloodshot_out/a.mp4",
+        "/api/contents/content/bloodshot_out/a.mp4",
+    ]
+
+
+def test_async_queue_colab_execute_job_and_cli_wait_roundtrip(tmp_path: Path) -> None:
+    """async_queue=True returns queued immediately and pentagem-cli wait returns CAS hashes."""
+    import io
+    import json
+
+    from pentagem import cli
+
+    out_bytes = b"async-celadon-result"
+    out_sha = hashlib.sha256(out_bytes).hexdigest()
+
+    class AsyncFakeApi(FakeColabApi):
+        def execute_command(
+            self,
+            *,
+            runtime_id: str,
+            script_or_notebook: str,
+            proxy_token: str,
+            checkpoint_cas_hash: str | None = None,
+            timeout_sec: float = 60.0,
+        ) -> dict[str, Any]:
+            del runtime_id, script_or_notebook, proxy_token, checkpoint_cas_hash, timeout_sec
+            return {
+                "output": "done\nPENTAGEM_CAS_OUT:/content/bloodshot_out/clip.mp4\n",
+                "checkpoint_sha256": "ckpt-async",
+            }
+
+        def download_cas_output(
+            self,
+            *,
+            runtime_id: str,
+            proxy_url: str,
+            proxy_token: str,
+            rel_path: str,
+        ) -> bytes:
+            del runtime_id, proxy_url, proxy_token
+            assert rel_path == "bloodshot_out/clip.mp4"
+            return out_bytes
+
+    svc, cas, wal, _api, _proxy, _clk = _make_service(tmp_path, api=AsyncFakeApi())
+    q = svc.handle(
+        action="execute_job",
+        script_or_notebook="print('render')",
+        accelerator_tier="L4",
+        job_id="async-job-1",
+        async_queue=True,
+    )
+    assert q.status == "queued"
+    assert q.metadata["job_id"] == "async-job-1"
+
+    out = io.StringIO()
+    rc = cli.main(
+        ["wait", "--job-id", "async-job-1", "--wal-path", str(tmp_path / "wal.db"), "--timeout-s", "5"],
+        stdout=out,
+    )
+    assert rc == 0, out.getvalue()
+    data = json.loads(out.getvalue())
+    assert data["state"] == "COMPLETED"
+    assert data["cas_hash"] == out_sha
+    assert data["output_cas_hashes"]["/content/bloodshot_out/clip.mp4"] == out_sha
+    blob_path = cas.get_blob(out_sha)
+    assert blob_path is not None and blob_path.read_bytes() == out_bytes
+
+
+def test_resolve_interactive_redirect_uri_switches_when_port_occupied() -> None:
+    """When 127.0.0.1:port is already occupied, OAuth callback picks a free loopback port."""
+    import io
+    import socket
+
+    from pentagem import cli
+
+    busy = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    busy.bind(("127.0.0.1", 0))
+    busy.listen(1)
+    try:
+        busy_port = busy.getsockname()[1]
+        out = io.StringIO()
+        resolved = cli._resolve_interactive_redirect_uri(  # noqa: SLF001
+            f"http://127.0.0.1:{busy_port}/callback", out
+        )
+        assert resolved != f"http://127.0.0.1:{busy_port}/callback"
+        assert resolved.startswith("http://127.0.0.1:")
+        assert resolved.endswith("/callback")
+    finally:
+        busy.close()

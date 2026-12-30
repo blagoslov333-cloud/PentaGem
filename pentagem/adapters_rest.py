@@ -353,7 +353,15 @@ class HttpxColabApiAdapter:
                 op_data = op_resp.json()
                 if isinstance(op_data, dict) and op_data.get("done"):
                     if op_data.get("error"):
-                        raise RuntimeError(f"Colab operation failed: {op_data['error']}")
+                        err_obj = op_data["error"]
+                        err_txt = json.dumps(err_obj) if isinstance(err_obj, dict) else str(err_obj)
+                        if "NO_RUNTIMES" in err_txt or "assign quota exhausted" in err_txt:
+                            raise RuntimeError(
+                                f"COLAB_GPU_ASSIGN_COOLDOWN ({tier}): {err_obj} "
+                                "(short-window GPU assignment cap; reuse one warm runtime via "
+                                "execute_batch, retry after cooldown, or use CPU_HIGHMEM)"
+                            )
+                        raise RuntimeError(f"Colab operation failed: {err_obj}")
                     data = dict(op_data.get("response") or {})
                     break
                 if time.monotonic() >= deadline:
@@ -431,12 +439,25 @@ class HttpxColabApiAdapter:
         base = proxy_url.rstrip("/")
         proxy_headers = {"X-Colab-Runtime-Proxy-Token": proxy_token, "Origin": base}
         validate_zero_oauth(proxy_headers, code)
-        k_resp = self._client.post(
-            f"{base}/api/kernels",
-            headers=proxy_headers,
-            json={"name": "python3"},
-        )
-        k_resp.raise_for_status()
+        k_resp: httpx.Response | None = None
+        for attempt in range(3):
+            try:
+                k_resp = self._client.post(
+                    f"{base}/api/kernels",
+                    headers=proxy_headers,
+                    json={"name": "python3"},
+                    timeout=30.0,
+                )
+                if k_resp.status_code in (502, 503, 504) and attempt < 2:
+                    time.sleep(2.0 * (attempt + 1))
+                    continue
+                k_resp.raise_for_status()
+                break
+            except (httpx.TransportError, httpx.TimeoutException):
+                if attempt >= 2:
+                    raise
+                time.sleep(2.0 * (attempt + 1))
+        assert k_resp is not None
         kernel_id = str(k_resp.json()["id"])
 
         sess_id = uuid.uuid4().hex
@@ -469,15 +490,29 @@ class HttpxColabApiAdapter:
         )
         outputs: list[str] = []
         errors: list[str] = []
+        ws_attempts = 3
         try:
-            with ws_connect(
-                ws_url,
-                additional_headers=proxy_headers,
-                ping_interval=20,
-                ping_timeout=20,
-                open_timeout=20,
-                close_timeout=5,
-            ) as ws:
+            ws_conn = None
+            last_ws_exc: Exception | None = None
+            for attempt in range(ws_attempts):
+                try:
+                    ws_conn = ws_connect(
+                        ws_url,
+                        additional_headers=proxy_headers,
+                        ping_interval=20,
+                        ping_timeout=20,
+                        open_timeout=30,
+                        close_timeout=5,
+                    )
+                    break
+                except (TimeoutError, OSError) as exc:
+                    last_ws_exc = exc
+                    if attempt + 1 < ws_attempts:
+                        time.sleep(2.0 * (attempt + 1))
+            if ws_conn is None:
+                assert last_ws_exc is not None
+                raise last_ws_exc
+            with ws_conn as ws:
                 ws.send(req_frame)
                 deadline = time.monotonic() + max(0.1, float(timeout_sec))
                 while time.monotonic() < deadline:
@@ -570,12 +605,38 @@ class HttpxColabApiAdapter:
         base = proxy_url.rstrip("/")
         proxy_headers = {"X-Colab-Runtime-Proxy-Token": proxy_token, "Origin": base}
         validate_zero_oauth(proxy_headers, clean_rel)
-        resp = self._client.get(
-            f"{base}/api/contents/{clean_rel}",
-            headers=proxy_headers,
-            params={"content": "1", "format": "base64"},
-            timeout=120.0,
-        )
+        candidates = [clean_rel]
+        if clean_rel.startswith("content/"):
+            alt = clean_rel.removeprefix("content/")
+            if alt:
+                candidates.append(alt)
+        else:
+            candidates.append(f"content/{clean_rel}")
+
+        resp: httpx.Response | None = None
+        for cand_idx, cand_rel in enumerate(candidates):
+            for attempt in range(3):
+                try:
+                    resp = self._client.get(
+                        f"{base}/api/contents/{cand_rel}",
+                        headers=proxy_headers,
+                        params={"content": "1", "format": "base64"},
+                        timeout=120.0,
+                    )
+                    if resp.status_code == 404 and cand_idx + 1 < len(candidates):
+                        break
+                    if resp.status_code in (502, 503, 504) and attempt < 2:
+                        time.sleep(1.5 * (attempt + 1))
+                        continue
+                    resp.raise_for_status()
+                    break
+                except (httpx.TransportError, httpx.TimeoutException):
+                    if attempt >= 2:
+                        raise
+                    time.sleep(1.5 * (attempt + 1))
+            if resp is not None and resp.status_code < 400:
+                break
+        assert resp is not None
         resp.raise_for_status()
         payload = resp.json()
         fmt = payload.get("format")

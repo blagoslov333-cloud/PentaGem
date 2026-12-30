@@ -35,8 +35,7 @@ def main(
 ) -> int:
     """Forward newline-delimited JSON-RPC frames between stdio and Named Pipe."""
     _ = argv
-    in_stream = stdin or sys.stdin
-    out_stream = stdout or sys.stdout
+    in_stream, out_stream = stdin or sys.stdin, stdout or sys.stdout
     if stdin is None:
         _reconfigure_utf8(in_stream)
     if stdout is None:
@@ -47,15 +46,21 @@ def main(
         for line in in_stream:
             if not line.strip():
                 continue
-            pipe.write(line if line.endswith("\n") else line + "\n")
-            pipe.flush()
-            if _is_notification(line):
-                continue
-            resp = pipe.readline()
-            if not resp:
-                break
-            out_stream.write(resp if resp.endswith("\n") else resp + "\n")
-            out_stream.flush()
+            wire, is_notif, resp = (line if line.endswith("\n") else line + "\n"), _is_notification(line), ""
+            for attempt in range(2):
+                try:
+                    pipe.write(wire); pipe.flush()
+                    if is_notif: break
+                    if (resp := pipe.readline()): break
+                except OSError:
+                    resp = ""
+                if attempt == 0:
+                    try: pipe.close()
+                    except OSError: pass
+                    pipe = opener(PIPE_NAME)
+            if is_notif: continue
+            if not resp: break
+            out_stream.write(resp if resp.endswith("\n") else resp + "\n"); out_stream.flush()
     finally:
         pipe.close()
     return 0

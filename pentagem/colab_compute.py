@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime
@@ -27,7 +28,7 @@ from pentagem.proxy_stream import (
     validate_zero_oauth,
 )
 from pentagem.quota_pacer import AutoQuotaPacer
-from pentagem.wal_saga import WalSagaStore
+from pentagem.wal_saga import JobState, WalSagaStore
 
 _FALLBACK_ORDER: tuple[str, ...] = ("H100", "A100", "L4")
 _DEFAULT_PROXY_REFRESH_SEC = 2700  # 45 minutes (Colab proxy JWT TTL is ~60 minutes)
@@ -373,14 +374,18 @@ class ColabComputeService:
             if not clean_rel or ".." in Path(clean_rel).parts:
                 raise ValueError(f"Invalid PENTAGEM_CAS_OUT path: {rel_path!r}")
             if hasattr(self._api, "download_cas_output"):
-                out_bytes = self._api.download_cas_output(
-                    runtime_id=runtime_id,
-                    proxy_url=proxy_url,
-                    proxy_token=proxy_token,
-                    rel_path=clean_rel,
-                )
-                record = self._cas.put_blob(out_bytes, TtlClass.WORKING_BUS_30D)
-                output_cas_hashes[rel_path] = record.sha256
+                try:
+                    out_bytes = self._api.download_cas_output(
+                        runtime_id=runtime_id,
+                        proxy_url=proxy_url,
+                        proxy_token=proxy_token,
+                        rel_path=clean_rel,
+                    )
+                    record = self._cas.put_blob(out_bytes, TtlClass.WORKING_BUS_30D)
+                    output_cas_hashes[rel_path] = record.sha256
+                except Exception as dl_exc:
+                    dl_msg = f"CAS download failed for {rel_path}: {dl_exc}"
+                    exec_err = f"{exec_err}; {dl_msg}" if exec_err else dl_msg
 
         first_out_sha = (
             next(iter(output_cas_hashes.values()))
@@ -655,8 +660,6 @@ class ColabComputeService:
         del (
             checkpoint_interval_sec,
             confirmation_token,
-            async_queue,
-            workspace_root,
             trusted_ctx,
         )
         requested_tier = normalize_tier_name(accelerator_tier)
@@ -667,6 +670,105 @@ class ColabComputeService:
                 sort_keys=True,
             ).encode("utf-8")
         ).hexdigest()
+
+        if async_queue and action in {"execute_job", "execute_batch"}:
+            if script_or_notebook:
+                validate_zero_oauth({}, script_or_notebook)
+            if batch_jobs:
+                for raw_item in batch_jobs:
+                    if isinstance(raw_item, BatchJobSpec):
+                        validate_zero_oauth({}, raw_item.script_or_notebook)
+                    elif isinstance(raw_item, dict):
+                        validate_zero_oauth({}, str(raw_item.get("script_or_notebook", "")))
+            init_payload: dict[str, Any] = {
+                "action": action,
+                "requested_tier": requested_tier,
+                "status": "queued",
+            }
+            ws_dir = workspace_root or Path(".").resolve()
+            if self._wal.get_job(effective_job_id) is None:
+                self._wal.create_job(
+                    job_id=effective_job_id,
+                    kind=f"colab_{action}",
+                    slug=effective_job_id,
+                    workspace_root=ws_dir,
+                    payload=init_payload,
+                )
+            else:
+                self._wal.transition_job(effective_job_id, JobState.PENDING, payload=init_payload)
+            self._wal.transition_job(
+                effective_job_id,
+                JobState.RUNNING,
+                payload={"status": "running", "requested_tier": requested_tier},
+            )
+
+            def _run_async() -> None:
+                try:
+                    env = self.handle(
+                        action=action,
+                        script_or_notebook=script_or_notebook,
+                        input_cas_hashes=input_cas_hashes,
+                        accelerator_tier=requested_tier,
+                        exact_tier_only=exact_tier_only,
+                        timeout_sec=timeout_sec,
+                        job_id=effective_job_id,
+                        async_queue=False,
+                        workspace_root=workspace_root,
+                        batch_jobs=batch_jobs,
+                        stop_on_error=stop_on_error,
+                        include_remote=include_remote,
+                    )
+                    meta = dict(env.metadata) if isinstance(env.metadata, dict) else {}
+                    final_payload: dict[str, Any] = {
+                        "status": env.status,
+                        "cas_hash": env.cas_hash,
+                        "error_code": env.error_code,
+                        "remediation": env.remediation,
+                        "tier_used": meta.get("tier_used"),
+                        "elapsed_sec": meta.get("elapsed_sec"),
+                        "estimated_cu_burned": meta.get("estimated_cu_burned"),
+                        "output_cas_hashes": meta.get("output_cas_hashes", {}),
+                        "output": str(meta.get("output", ""))[-4000:],
+                        "error": meta.get("error"),
+                    }
+                    if env.status == "ok":
+                        target_state = JobState.COMPLETED
+                    elif env.status == "quarantined":
+                        target_state = JobState.QUARANTINED
+                    else:
+                        target_state = JobState.FAILED
+                    self._wal.transition_job(effective_job_id, target_state, payload=final_payload)
+                except Exception as exc:
+                    self._wal.transition_job(
+                        effective_job_id,
+                        JobState.FAILED,
+                        payload={
+                            "status": "error",
+                            "error_code": "COLAB_ASYNC_ERROR",
+                            "error": str(exc),
+                        },
+                    )
+
+            worker = threading.Thread(
+                target=_run_async,
+                name=f"colab-async-{effective_job_id[:24]}",
+                daemon=True,
+            )
+            worker.start()
+            return BridgeResultEnvelope(
+                status="queued",
+                tool="bridge_colab_compute",
+                request_hash=req_hash,
+                zero_paid_api_cost=True,
+                metadata={
+                    "job_id": effective_job_id,
+                    "async_queue": True,
+                    "requested_tier": requested_tier,
+                    "wait_hint": (
+                        f"pentagem-cli wait --job-id {effective_job_id} --timeout-s {timeout_sec}"
+                    ),
+                },
+            )
 
         if action == "execute_batch":
             return self.execute_batch(
